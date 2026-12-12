@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/triggers/check",
+      "schedule": "0 5 * * *"
+    }
+  ],
+  "installCommand": "npm ci"
+}
