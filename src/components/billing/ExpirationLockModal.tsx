@@ -2,9 +2,11 @@
 
 import * as React from "react"
 import Link from "next/link"
+import { usePathname } from "next/navigation"
 import { Lock, ArrowRight, ShieldAlert } from "lucide-react"
 
 export function ExpirationLockModal() {
+  const pathname = usePathname()
   const [isExpired, setIsExpired] = React.useState(false)
 
   React.useEffect(() => {
@@ -60,7 +62,7 @@ export function ExpirationLockModal() {
     checkStatus()
   }, [])
 
-  if (!isExpired) return null
+  if (!isExpired || pathname === "/dashboard/payment") return null
 
   return (
     <div className="fixed inset-0 z-[100] bg-black/55 flex items-center justify-center p-4">
@@ -86,7 +88,7 @@ export function ExpirationLockModal() {
             <span>Upgrade available:</span>
           </div>
           <p className="text-[var(--muted)] text-[11px] mt-1">
-            Pay by <strong>card</strong> through Stripe ($19 a month)
+            Pay <strong>once</strong> by card through Stripe ($19 for 30 days)
           </p>
         </div>
 

@@ -57,9 +57,9 @@ export default function PrivacyPage() {
           <div className="border-t border-[var(--border)] pt-6">
             <h2 className="mb-2 text-base font-semibold text-[var(--text)]">5. Billing</h2>
             <p>
-              Payments go through Stripe only. Billing terms — $19 per month
-              for Pro, 90-day free trial, no refunds — are stated on the
-              Terms page.
+              Payments go through Stripe only. Pro is a one-time $19 payment
+              for 30 days of access and does not renew automatically. The
+              90-day free trial and refund policy are stated on the Terms page.
             </p>
           </div>
 

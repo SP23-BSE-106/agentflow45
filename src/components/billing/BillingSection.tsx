@@ -186,7 +186,7 @@ export function BillingSection() {
               {/* Stripe charges unit_amount 1900 in USD; a rupee figure here
                   would quote a price nobody is ever charged. */}
               <span className="text-2xl font-semibold text-[var(--text)] font-mono">$19</span>
-              <span className="text-xs text-[var(--muted)]"> / month</span>
+              <span className="text-xs text-[var(--muted)]"> one-time · 30 days</span>
             </div>
           </div>
           <p className="text-xs text-[var(--muted)] mb-4">Keep full access after 90 days, with faster running and access for other apps.</p>
@@ -205,17 +205,14 @@ export function BillingSection() {
         {/* Stripe Section */}
         <div className="space-y-4 text-xs">
           <p className="text-[var(--muted)]">
-            Pay safely by card through Stripe, our payment provider. This is test
-            mode right now, so no real money moves.
+            Pay once by card through Stripe. Each $19 payment gives you 30 days
+            of Pro access; it does not renew or charge you automatically.
           </p>
-          <div className="notice notice-warn">
-            <span className="font-semibold">Test mode:</span> use the test card number <code className="bg-[var(--surface-2)] px-1.5 py-0.5 rounded-[2px] font-mono">4242 4242 4242 4242</code> — no real payment is taken.
-          </div>
 
           <button type="button" onClick={handleStripeCheckout} disabled={isRedirectingStripe} className="btn btn-primary">
             {isRedirectingStripe && <Loader2 className="icon-sm mr-2 animate-spin" />}
             <CreditCard className="icon-sm mr-2" />
-            Pay $19 a month with Stripe
+            Pay $19 once for 30 days with Stripe
           </button>
         </div>
       </div>

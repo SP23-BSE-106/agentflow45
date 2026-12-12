@@ -44,6 +44,7 @@ function webhookEvent(userId) {
     data: {
       object: {
         id: 'cs_test_1',
+        mode: 'payment',
         customer_details: { email: 'buyer@example.com' },
         customer: 'cus_test_1',
         subscription: null,
@@ -137,6 +138,10 @@ test('webhook: replayed event id does not extend the subscription', async () => 
 
 test('checkout: client-supplied line_items ignored, fixed $19 / 1900 charged', async () => {
   jwtFake.__setToken('tok-user-a')
+  const originalDomain = process.env.DOMAIN
+  const originalNodeEnv = process.env.NODE_ENV
+  process.env.DOMAIN = 'https://agentflow.example/?tracking=preview'
+  process.env.NODE_ENV = 'production'
   const res = await checkout.POST(
     req('http://localhost:3000/api/payments/checkout', {
       body: {
@@ -150,13 +155,62 @@ test('checkout: client-supplied line_items ignored, fixed $19 / 1900 charged', a
       },
     }),
   )
+  if (originalDomain === undefined) delete process.env.DOMAIN
+  else process.env.DOMAIN = originalDomain
+  if (originalNodeEnv === undefined) delete process.env.NODE_ENV
+  else process.env.NODE_ENV = originalNodeEnv
   assert.strictEqual(res.status, 200)
   const created = stripeFake.__createdSessions()
   assert.strictEqual(created.length, 1)
+  assert.strictEqual(created[0].params.mode, 'payment')
+  assert.strictEqual(created[0].params.ui_mode, 'hosted_page')
+  assert.strictEqual(
+    created[0].params.success_url,
+    'https://agentflow.example/dashboard/payment?session_id={CHECKOUT_SESSION_ID}&success=true',
+  )
+  assert.strictEqual(
+    created[0].params.cancel_url,
+    'https://agentflow.example/dashboard/payment?canceled=true',
+  )
   const item = created[0].params.line_items[0]
   assert.strictEqual(item.price_data.unit_amount, 1900)
   assert.strictEqual(item.price_data.currency, 'usd')
+  assert.strictEqual(item.price_data.recurring, undefined)
   assert.strictEqual(item.quantity, 1)
+})
+
+test('checkout: development return URL stays on the app origin', async () => {
+  jwtFake.__setToken('tok-user-a')
+  const originalDomain = process.env.DOMAIN
+  const originalNodeEnv = process.env.NODE_ENV
+  const createdBefore = stripeFake.__createdSessions().length
+  process.env.DOMAIN = 'https://agentflow.example'
+  process.env.NODE_ENV = 'development'
+  try {
+    const res = await checkout.POST(
+      req('http://localhost:3000/api/payments/checkout', { body: {} }),
+    )
+    assert.strictEqual(res.status, 200)
+  } finally {
+    if (originalDomain === undefined) delete process.env.DOMAIN
+    else process.env.DOMAIN = originalDomain
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = originalNodeEnv
+  }
+  const created = stripeFake.__createdSessions()
+  assert.strictEqual(created.length, createdBefore + 1)
+  assert.strictEqual(
+    created[created.length - 1].params.success_url,
+    'http://localhost:3000/dashboard/payment?session_id={CHECKOUT_SESSION_ID}&success=true',
+  )
+})
+
+test('checkout: anonymous checkout rejected so payment is tied to an account', async () => {
+  jwtFake.__reset()
+  const createdBefore = stripeFake.__createdSessions().length
+  const res = await checkout.POST(req('http://localhost:3000/api/payments/checkout', { body: {} }))
+  assert.strictEqual(res.status, 401)
+  assert.strictEqual(stripeFake.__createdSessions().length, createdBefore)
 })
 
 test('verify-session: paid $19 session for the caller grants Pro', async () => {
@@ -164,6 +218,7 @@ test('verify-session: paid $19 session for the caller grants Pro', async () => {
   await dbFake.__db.collection('users').insertOne({ _id: new ObjectId(jwtFake.USER_A_ID), email: 'a@example.com' })
   stripeFake.__seedSession({
     id: 'cs_ok',
+    mode: 'payment',
     payment_status: 'paid',
     status: 'complete',
     amount_total: 1900,
@@ -187,6 +242,7 @@ test('verify-session: wrong amount rejected and grants nothing', async () => {
   jwtFake.__setToken('tok-user-a')
   stripeFake.__seedSession({
     id: 'cs_cheap',
+    mode: 'payment',
     payment_status: 'paid',
     status: 'complete',
     amount_total: 100,
@@ -203,12 +259,13 @@ test('verify-session: wrong amount rejected and grants nothing', async () => {
   assert.notStrictEqual(user.subscriptionPlan, 'pro')
 })
 
-test('verify-session: session belonging to another user rejected', async () => {
+test('verify-session: paid session activates its linked account without a login cookie', async () => {
   await dbFake.__db.collection('users').insertOne({ _id: new ObjectId(jwtFake.USER_A_ID), email: 'a@example.com' })
   await dbFake.__db.collection('users').insertOne({ _id: new ObjectId(jwtFake.USER_B_ID), email: 'b@example.com' })
-  jwtFake.__setToken('tok-user-a')
+  jwtFake.__reset()
   stripeFake.__seedSession({
     id: 'cs_other',
+    mode: 'payment',
     payment_status: 'paid',
     status: 'complete',
     amount_total: 1900,
@@ -220,16 +277,19 @@ test('verify-session: session belonging to another user rejected', async () => {
   const res = await verifySession.POST(
     req('http://localhost:3000/api/payments/verify-session', { body: { sessionId: 'cs_other' } }),
   )
-  assert.notStrictEqual(res.status, 200, 'another user session was accepted')
-  const caller = await dbFake.__db.collection('users').findOne({ _id: new ObjectId(jwtFake.USER_A_ID) })
-  assert.notStrictEqual(caller.subscriptionPlan, 'pro')
+  assert.strictEqual(res.status, 200)
+  const linkedUser = await dbFake.__db.collection('users').findOne({ _id: new ObjectId(jwtFake.USER_B_ID) })
+  assert.strictEqual(linkedUser.subscriptionPlan, 'pro')
+  const otherUser = await dbFake.__db.collection('users').findOne({ _id: new ObjectId(jwtFake.USER_A_ID) })
+  assert.notStrictEqual(otherUser.subscriptionPlan, 'pro')
 })
 
-test('verify-session: replayed session rejected', async () => {
+test('verify-session: replay is idempotent and does not extend Pro access', async () => {
   await dbFake.__db.collection('users').insertOne({ _id: new ObjectId(jwtFake.USER_A_ID), email: 'a@example.com' })
   jwtFake.__setToken('tok-user-a')
   stripeFake.__seedSession({
     id: 'cs_replay',
+    mode: 'payment',
     payment_status: 'paid',
     status: 'complete',
     amount_total: 1900,
@@ -242,8 +302,15 @@ test('verify-session: replayed session rejected', async () => {
     req('http://localhost:3000/api/payments/verify-session', { body: { sessionId: 'cs_replay' } }),
   )
   assert.strictEqual(first.status, 200)
+  const userAfterFirst = await dbFake.__db.collection('users').findOne({ _id: new ObjectId(jwtFake.USER_A_ID) })
   const second = await verifySession.POST(
     req('http://localhost:3000/api/payments/verify-session', { body: { sessionId: 'cs_replay' } }),
   )
-  assert.notStrictEqual(second.status, 200, 'replayed session was accepted a second time')
+  assert.strictEqual(second.status, 200)
+  const userAfterSecond = await dbFake.__db.collection('users').findOne({ _id: new ObjectId(jwtFake.USER_A_ID) })
+  assert.strictEqual(
+    userAfterSecond.subscriptionEndsAt.getTime(),
+    userAfterFirst.subscriptionEndsAt.getTime(),
+    're-verification extended Pro access',
+  )
 })

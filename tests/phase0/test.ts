@@ -361,10 +361,12 @@ async function main(): Promise<void> {
   check(
     items.length === 1 &&
       (items[0].price_data as { unit_amount: number }).unit_amount === 1900 &&
-      (items[0].price_data as { currency: string }).currency === 'usd',
-    'server line items are the fixed $19 Pro price',
+      (items[0].price_data as { currency: string }).currency === 'usd' &&
+      !('recurring' in (items[0].price_data as Record<string, unknown>)),
+    'server line items are a fixed $19 one-time payment for 30-day Pro access',
   )
   const paidSession = {
+    mode: 'payment',
     amount_total: 1900,
     currency: 'usd',
     payment_status: 'paid',
@@ -387,6 +389,14 @@ async function main(): Promise<void> {
   check(
     checkSessionGrantsPro({ ...paidSession, payment_status: 'unpaid', status: 'open' }, 'user-1') !== null,
     'unpaid session does not grant Pro',
+  )
+  check(
+    checkSessionGrantsPro({ ...paidSession, payment_status: 'unpaid', status: 'complete' }, 'user-1') !== null,
+    'completed but unpaid session does not grant Pro',
+  )
+  check(
+    checkSessionGrantsPro({ ...paidSession, mode: 'subscription' }, 'user-1') !== null,
+    'recurring subscription sessions are not treated as one-time purchases',
   )
 
   // ── P0-4: encryption round-trip + agent key routing ─────────────────

@@ -3,7 +3,8 @@
  * server — no handler ever takes a price, amount, or line item from the
  * client. Checkout builds its line items from these constants, and both
  * verify-session and the webhook refuse to grant Pro unless the Stripe
- * session actually paid this amount in this currency.
+ * session actually completed a one-time payment for this amount in this
+ * currency.
  */
 
 export const PRO_PRICE_CENTS = 1900 // $19.00
@@ -107,6 +108,7 @@ export function hasActiveAccess(user: SubscriptionLike, now: Date = new Date()):
 }
 
 export type PaidSessionLike = {
+  mode?: string | null
   amount_total?: number | null
   currency?: string | null
   payment_status?: string | null
@@ -115,8 +117,8 @@ export type PaidSessionLike = {
 }
 
 /**
- * Check a Stripe checkout session before granting Pro. Returns an error
- * message when the session must not grant anything, else null.
+ * Check a Stripe one-time checkout session before granting Pro. Returns an
+ * error message when the session must not grant anything, else null.
  * `callerUserId` is the logged-in user asking for the upgrade; when it is
  * given, the session must belong to that user.
  */
@@ -124,8 +126,8 @@ export function checkSessionGrantsPro(
   session: PaidSessionLike,
   callerUserId?: string,
 ): string | null {
-  const paid = session.payment_status === 'paid' || session.status === 'complete'
-  if (!paid) return 'Payment incomplete or pending.'
+  if (session.mode !== 'payment') return 'This checkout session is not a one-time payment.'
+  if (session.payment_status !== 'paid') return 'Payment incomplete or pending.'
   if (typeof session.amount_total !== 'number' || session.amount_total < PRO_PRICE_CENTS) {
     return `Paid amount does not match the Pro price of $${(PRO_PRICE_CENTS / 100).toFixed(2)}.`
   }
@@ -138,18 +140,17 @@ export function checkSessionGrantsPro(
   return null
 }
 
-/** The fixed server-side line items for a Pro checkout. No client input. */
+/** The fixed server-side line items for one 30-day Pro access purchase. */
 export function proLineItems(): Array<Record<string, unknown>> {
   return [
     {
       price_data: {
         currency: PRO_PRICE_CURRENCY,
         product_data: {
-          name: 'AgentFlow Pro Subscription',
-          description: 'Access to all agent canvas workflows, execution nodes, and templates.',
+          name: 'AgentFlow Pro - 30-day access',
+          description: '30 days of Pro access. One-time payment; renew manually.',
         },
         unit_amount: PRO_PRICE_CENTS,
-        recurring: { interval: 'month' },
       },
       quantity: 1,
     },

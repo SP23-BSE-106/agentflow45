@@ -41,7 +41,7 @@ export default function LandingPage() {
     { label: "Steps to pick from", value: String(CANVAS_NODE_TYPE_COUNT) },
     { label: "AI providers", value: "4" },
     { label: "Free trial", value: "90 days" },
-    { label: "Price after trial", value: "$19/mo" },
+    { label: "Price after trial", value: "$19 once" },
   ];
 
   const features = [
@@ -76,6 +76,7 @@ export default function LandingPage() {
     {
       name: "Free Trial",
       price: "$0",
+      period: "90 days",
       highlight: false,
       features: [
         "90 days of full access",
@@ -87,13 +88,13 @@ export default function LandingPage() {
     },
     {
       name: "Pro Plan",
-      // Stripe charges unit_amount 1900 USD — the page has to say the same
-      // number the customer is actually charged.
       price: "$19",
+      period: "one-time",
       highlight: true,
       features: [
         "Everything in the free trial",
-        "Unlimited access after 90 days",
+        "30 days of Pro access per purchase",
+        "Renew manually; no automatic billing",
         "Run your workflows",
         "Pay safely by card (Stripe)",
         "Use it from your own apps",
@@ -102,6 +103,7 @@ export default function LandingPage() {
     {
       name: "Enterprise",
       price: "Custom",
+      period: "",
       highlight: false,
       features: [
         "Custom steps & connections",
@@ -368,8 +370,8 @@ export default function LandingPage() {
                   <div className="flex flex-1 flex-col p-4">
                     <p className="mb-6 flex items-baseline gap-1">
                       <span className="font-mono text-4xl font-semibold tabular-nums">{tier.price}</span>
-                      {tier.price !== "Custom" && (
-                        <span className="text-sm text-[var(--muted)]">/mo</span>
+                      {tier.period && (
+                        <span className="text-sm text-[var(--muted)]">{tier.period}</span>
                       )}
                     </p>
                     <ul className="flex-1 list-none space-y-2 p-0 text-sm text-[var(--muted)]">

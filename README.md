@@ -105,9 +105,9 @@ This README describes what the code does today. Anything not yet working is mark
 
 ### 💳 7. Billing (Stripe only)
 
-* **Plans** — Free at `$0`, Pro at `$19 / month`, Enterprise as *Contact Sales* (routes to `/contact`).
+* **Plans** — Free at `$0`, Pro at `$19` for 30 days per one-time purchase (manual renewal; no auto-billing), Enterprise as *Contact Sales* (routes to `/contact`).
 * **The displayed price is the charged price** — the landing page and the billing section both show `$19`, matching the Stripe product's `unit_amount: 1900` (USD). No display currency is used that Stripe does not actually charge.
-* **Checkout flow** — `POST /api/payments/checkout` creates a Stripe Checkout session, `verify-session` confirms it, `webhook` handles the events. The Stripe client is created lazily so a missing key fails at call time instead of breaking `next build`.
+* **Checkout flow** — `POST /api/payments/checkout` creates a fixed $19 one-time Stripe Checkout session. On return, `verify-session` confirms the paid session and grants 30 days of Pro; no webhook or publishable key is required for this hosted Checkout flow. The Stripe client is created lazily so a missing secret key fails at call time instead of breaking `next build`.
 * There is no Cash on Delivery, JazzCash or EasyPaisa path — payments go through Stripe exclusively.
 
 ### 🔌 8. Public execute API
@@ -218,7 +218,7 @@ Twelve serverless functions. Per-domain traffic is routed through catch-all hand
 | `/api/auth/[[...path]]` | `signup`, `login`, `logout`, `me`, `profile`, `change-password`, `forgot-password`, `reset-password`, `verify-email`, `resend-verification`, `google/start`, `google/callback` |
 | `/api/agents/[[...path]]` | list/create/get/patch/delete agents, `generate`, `runs`, `capabilities`, `versions` |
 | `/api/rag/[[...path]]` | `upload`, `status`, `query`, `chat`, `reindex` |
-| `/api/payments/[[...path]]` | `checkout`, `verify-session`, `webhook` |
+| `/api/payments/[[...path]]` | `checkout`, `verify-session`; the legacy `webhook` route is not required for one-time payments |
 | `/api/settings/[[...path]]` | `api-keys`, `system`, `workspace` |
 | `/api/orchestrate/[[...path]]` | multi-agent run; `plan` generates a supervisor plan without executing it (`/api/supervisor/plan` still works via a rewrite) |
 | `/api/runs/[[...path]]` | list/create/get runs, tasks, messages, evaluations, approvals, events; `cancel` / `resume` (resume re-executes from the checkpoint) |
@@ -318,9 +318,9 @@ GOOGLE_SCOPES=openid email profile
 
 # --- billing ---
 STRIPE_SECRET_KEY=sk_test_...
-STRIPE_WEBHOOK_SECRET=whsec_...
+# STRIPE_PUBLISHABLE_KEY=pk_test_...  # not needed for hosted Checkout
 
-# --- app URL (required for Stripe checkout return URLs) ---
+# --- deployed app URL (required in production; local development uses its current origin) ---
 DOMAIN=https://your-deployed-app.example.com
 
 # --- dev only ---

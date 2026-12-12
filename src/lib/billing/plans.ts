@@ -5,7 +5,8 @@
  * Free, and the 90-day trial is a time-box on Free, not a third plan
  * (see `hasActiveAccess` in src/lib/payments.ts — the trial gate stays
  * the authority on whether a lapsed user may create agents at all).
- * Pro is the paid tier ($19/month, PRO_PRICE_CENTS in payments.ts).
+ * Pro is the paid tier ($19 for 30 days per one-time purchase,
+ * PRO_PRICE_CENTS in payments.ts).
  *
  * The numbers below are explicit product limits, enforced server-side
  * through `checkEntitlement` (entitlements.ts). They are NEW: before
