@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { Navbar } from "@/components/ui/Navbar";
+import { SupportChatWidget } from "@/components/support/SupportChatWidget";
 
 export const PublicLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   return (
@@ -145,6 +146,7 @@ export const PublicLayout: React.FC<{ children: React.ReactNode }> = ({ children
           </div>
         </div>
       </footer>
+      <SupportChatWidget />
     </div>
   );
 };
