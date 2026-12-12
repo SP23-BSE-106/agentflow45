@@ -24,6 +24,7 @@
  * - M2/M3 (static): the builder's LLM panel reuses ProviderKeyField,
  *   stores a provider reference (llmProvider) and a model, lists no
  *   non-registry model id, and stores no key material in the step config.
+ *   Signed-in runs use the Settings key; guests can use browser BYOK.
  *
  * What is NOT covered here, honestly: clicking the panel in a browser,
  * and the live provider answers (the proof phase runs those against a
@@ -245,6 +246,43 @@ test('step-keys M2: a step naming a different provider from the agent key runs o
   assert.ok(!JSON.stringify(body).includes('sk-test-openrouter-9999'), 'agent key leaked into the execute response')
 })
 
+test('step-keys: a saved Settings key takes precedence over the agent key for the same step provider', async () => {
+  await seedStoredKey('openrouter', { key: 'sk-test-settings-openrouter-5555', model: 'openai/gpt-4o' })
+  const agentId = await seedAgent({
+    llmProvider: 'openrouter',
+    userApiKey: encrypt('sk-test-agent-openrouter-9999'),
+    workflow: llmGraph({
+      systemPrompt: 'Answer briefly.',
+      model: 'openai/gpt-4o',
+      llmProvider: 'openrouter',
+    }),
+  })
+  const { res, body } = await signedInExecute({ agentId: String(agentId), input: 'Use saved settings.' })
+  assert.strictEqual(res.status, 200, JSON.stringify(body))
+  assert.strictEqual(body.executed, true)
+  const call = llmFake.__calls().find((entry) => !llmFake.isCriticCall(entry))
+  assert.ok(call, 'no node call was recorded')
+  assert.strictEqual(call.agentKey.key, 'sk-test-settings-openrouter-5555', 'the node did not use the Settings key')
+  assert.ok(!JSON.stringify(body).includes('sk-test-settings-openrouter-5555'), 'Settings key leaked into the response')
+})
+
+test('step-keys: Classify Intent uses the agent provider key saved in Settings', async () => {
+  await seedStoredKey('openrouter', { key: 'sk-test-classifier-settings-5555', model: 'openai/gpt-4o' })
+  llmFake.__setText('CATEGORY: refunds\nKB_NEEDED: no\nQUERY: refund policy')
+  const agentId = await seedAgent({
+    llmProvider: 'openrouter',
+    userApiKey: encrypt('sk-test-classifier-agent-9999'),
+    workflow: llmGraph({ role: 'classify' }),
+  })
+  const { res, body } = await signedInExecute({ agentId: String(agentId), input: 'How do refunds work?' })
+  assert.strictEqual(res.status, 200, JSON.stringify(body))
+  assert.strictEqual(body.executed, true)
+  const call = llmFake.__calls().find((entry) => !llmFake.isCriticCall(entry))
+  assert.ok(call, 'Classify Intent did not call an LLM')
+  assert.strictEqual(call.agentKey.key, 'sk-test-classifier-settings-5555', 'Classify Intent did not use the saved Settings key')
+  assert.ok(!JSON.stringify(body).includes('sk-test-classifier-settings-5555'), 'Settings key leaked into the response')
+})
+
 test('step-keys M15: runAskNode forwards the run agentKey to the teammate call', async () => {
   const askerId = new ObjectId()
   const teammateId = new ObjectId()
@@ -329,11 +367,12 @@ test('step-keys M2/M3: the LLM panel reuses ProviderKeyField and stores no key m
   assert.ok(llmStart !== -1 && ragStart > llmStart, 'the LLM panel block was not found')
   const llmPanel = page.slice(llmStart, ragStart)
   assert.ok(llmPanel.includes('<ProviderKeyField'), 'the LLM panel does not render ProviderKeyField')
+  assert.ok(llmPanel.includes('useAccountKey={Boolean(agentId)}'), 'signed-in steps still request an API key')
   assert.ok(llmPanel.includes('llmProvider'), 'the LLM panel stores no provider reference (config.llmProvider)')
   assert.ok(!llmPanel.includes('moonshotai/Kimi-K3'), 'the LLM panel still lists moonshotai/Kimi-K3, which is not a registry model id')
   assert.ok(!llmPanel.includes('GPT-4o — OpenRouter'), 'the LLM panel still has the old hard-coded 4-model select')
-  // No key material is written into the step config: the only key the
-  // panel touches goes to the browser BYOK store, never to config.
+  // No key material is written into the step config: guest BYOK stays
+  // in browser session storage, and signed-in keys stay on the server.
   assert.ok(!/updateSelectedConfig\(\{\s*[^}]*\b(apiKey|key)\b/.test(llmPanel), 'the LLM panel writes a key into the step config')
   assert.ok(llmPanel.includes('loadByokKey'), 'the LLM panel does not read the browser BYOK key')
   assert.ok(llmPanel.includes('saveByokKey'), 'the LLM panel does not save the step key to the browser BYOK store')
@@ -348,10 +387,13 @@ test('step-keys M2/M3: the LLM panel reuses ProviderKeyField and stores no key m
   assert.ok(!allModels.includes('moonshotai/Kimi-K3'), 'the registry list contains the non-registry id moonshotai/Kimi-K3')
 })
 
-test('step-keys M5: the builder Run handlers send the browser BYOK key', async () => {
+test('step-keys M5: only guest builder runs send the browser BYOK key', async () => {
   const page = fs.readFileSync(BUILDER_PAGE, 'utf8')
   assert.ok(page.includes('loadByokKey()'), 'the builder never reads the browser BYOK key')
-  // Both Run paths (guest workflow post and signed-in agentId post) send it.
+  // The guest workflow post sends its browser key; signed-in runs resolve
+  // their provider key from Settings on the server.
   const agentKeySends = (page.match(/\.\.\.\(byokKey \? \{ agentKey: byokKey \} : \{\}\)/g) || []).length
-  assert.strictEqual(agentKeySends, 2, `expected both Run handlers to send agentKey, found ${agentKeySends}`)
+  assert.strictEqual(agentKeySends, 1, `expected only the guest Run handler to send agentKey, found ${agentKeySends}`)
+  const signedInRun = page.slice(page.indexOf('const runBody: Record<string, unknown> = {'))
+  assert.ok(!signedInRun.includes('agentKey'), 'the signed-in builder run overrides its Settings key')
 })

@@ -590,6 +590,37 @@ test('ffu B-M1 (step provider): the step provider key moves to the front of the 
   assert.ok(!JSON.stringify(result).includes('test-google-stored-7777'), 'step key leaked into the node result')
 })
 
+test('step provider: a Google node does not inherit the agent OpenAI model', async () => {
+  const dbFake = require('../fakes/db.cjs')
+  const jwtFake = require('../fakes/jwt.cjs')
+  const { encrypt } = require('@/lib/crypto')
+  await dbFake.__db.collection('api_keys').insertOne({
+    userId: jwtFake.USER_A_ID,
+    provider: 'google',
+    encryptedKey: encrypt(GOOGLE_GOOD.key),
+    keyPrefix: GOOGLE_GOOD.key.slice(-4),
+    model: GOOGLE_GOOD.model,
+    createdAt: new Date(),
+  })
+  const stub = stubFetch({
+    [GOOGLE_GOOD.key]: [okResponse('ANSWER-FROM-GEMINI')],
+    [OPENAI_GOOD.key]: [errorResponse(401, 'OpenAI should not be used for this node')],
+  })
+  const result = await nodeRunner.runWorkflowNode({
+    node: llmNode('n-gemini', { systemPrompt: 'Answer briefly.', llmProvider: 'google' }),
+    agent: { llmProvider: 'openai', model: 'gpt-4o-mini' },
+    userId: jwtFake.USER_A_ID,
+    input: 'Hello.',
+    originalInput: 'Hello.',
+    agentKeys: [OPENAI_GOOD],
+    deadKeys: new Set(),
+  })
+  assert.strictEqual(result.ok, true, `Google node did not answer: ${result.error || result.summary}`)
+  assert.strictEqual(result.state, 'ANSWER-FROM-GEMINI')
+  assert.strictEqual(stub.callsFor(GOOGLE_GOOD.key).length, 1, 'the saved Google key was not tried')
+  assert.strictEqual(stub.callsFor(OPENAI_GOOD.key).length, 0, 'the OpenAI key was used for a Google node')
+})
+
 test('ffu merge: a corrupt agent-saved key falls through to stored keys in the orchestrator resolver', async () => {
   // Merge-time preservation (resolveTeammate.ts): the orchestrator's
   // old inline resolver caught a decrypt failure on the agent-saved

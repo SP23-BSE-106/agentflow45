@@ -724,12 +724,22 @@ async function invokeLlm(args: {
     configNumber(node.config ?? {}, 'maxTokenBudget') ??
     agent?.maxTokenBudget ??
     1200
-  // O4(a): the agent-level `model` is the fallback pin when the step pins
-  // none. Same M4 semantics as before: an unservable pin fails honestly
-  // instead of answering on another model.
-  const model =
-    configString(node.config ?? {}, 'model') ??
-    (typeof agent?.model === 'string' && agent.model.trim() ? agent.model.trim() : undefined)
+  // O4(a): the agent-level model is a fallback only when it belongs to
+  // the provider selected for this step. Carrying an OpenAI model into a
+  // Gemini step makes the Gemini key ineligible and silently falls back
+  // to OpenAI.
+  const stepModel = configString(node.config ?? {}, 'model')
+  const agentModel = typeof agent?.model === 'string' ? agent.model.trim() : ''
+  const configuredProvider = configString(node.config ?? {}, 'llmProvider')?.trim().toLowerCase()
+  const agentModelProvider = agentModel ? providerForModelId(agentModel) : undefined
+  const agentProvider =
+    typeof agent?.llmProvider === 'string' ? agent.llmProvider.trim().toLowerCase() : ''
+  const agentModelMatchesStep =
+    !configuredProvider ||
+    (agentModelProvider
+      ? agentModelProvider === configuredProvider
+      : agentProvider === configuredProvider)
+  const model = stepModel ?? (agentModelMatchesStep && agentModel ? agentModel : undefined)
   // O4(b): temperature is a real panel field now (0–2, default 0.4).
   // Clamped, so a hand-written out-of-range value cannot reach a
   // provider that rejects it.
@@ -740,12 +750,12 @@ async function invokeLlm(args: {
   // Per-step provider (M2, D5(a)) — generalised for failover (B-M1):
   // the step stores a provider reference only — `config.llmProvider`,
   // or the provider that owns a pinned model — never key material. When
-  // the step names a different provider from the run's first key, the
-  // key the user stored for that provider moves to the FRONT of this
-  // node's candidate list (it does not replace the run key any more —
-  // the rest of the run order follows behind it, so a dead step key
-  // still fails over). When no stored key exists for the step's
-  // provider, the run list stands. Guests have no stored keys.
+  // the step names a provider with a saved Settings key, that key moves
+  // to the FRONT of this node's candidate list (the rest of the run
+  // order follows behind it, so a dead step key still fails over). An
+  // explicitly supplied caller key for the same provider remains first.
+  // When no stored key exists for the step's provider, the run list
+  // stands. Guests have no stored keys.
   const keyId = (key: AgentKey): string =>
     `${key.provider.trim().toLowerCase()}:${key.key.slice(-4)}`
   let nodeKeys: AgentKey[] =
@@ -755,14 +765,24 @@ async function invokeLlm(args: {
         ? [args.agentKey]
         : []
   const stepProvider =
-    configString(node.config ?? {}, 'llmProvider') ?? (model ? providerForModelId(model) : undefined)
+    configString(node.config ?? {}, 'llmProvider') ??
+    (model ? providerForModelId(model) : undefined) ??
+    (typeof agent?.llmProvider === 'string' ? agent.llmProvider : undefined)
   if (stepProvider && args.userId && args.userId !== 'guest') {
-    const firstProvider = nodeKeys[0]?.provider?.trim().toLowerCase()
-    if (firstProvider !== stepProvider) {
-      const stored = await loadStoredAgentKey(args.userId, stepProvider).catch(() => null)
-      if (stored) {
-        const stepKey: AgentKey = { ...stored, source: 'stored' }
-        nodeKeys = [stepKey, ...nodeKeys.filter((key) => keyId(key) !== keyId(stepKey))]
+    const normalizedStepProvider = stepProvider.trim().toLowerCase()
+    const firstKey = nodeKeys[0]
+    const firstProvider = firstKey?.provider?.trim().toLowerCase()
+    const callerOwnsStepProvider =
+      firstProvider === normalizedStepProvider && firstKey?.source === 'caller'
+    if (!callerOwnsStepProvider) {
+      const stepKey =
+        nodeKeys.find(
+          (key) =>
+            key.provider.trim().toLowerCase() === normalizedStepProvider && key.source === 'stored',
+        ) ?? (await loadStoredAgentKey(args.userId, normalizedStepProvider).catch(() => null))
+      if (stepKey) {
+        const storedStepKey: AgentKey = { ...stepKey, source: 'stored' }
+        nodeKeys = [storedStepKey, ...nodeKeys.filter((key) => keyId(key) !== keyId(storedStepKey))]
       }
     }
   }

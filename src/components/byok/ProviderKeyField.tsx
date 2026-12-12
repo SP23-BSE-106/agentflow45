@@ -27,6 +27,8 @@ export type ProviderKeyFieldProps = {
   onBaseUrlChange: (value: string) => void;
   model: string;
   onModelChange: (value: string) => void;
+  /** Use the signed-in account's saved provider key instead of prompting here. */
+  useAccountKey?: boolean;
   /** Prefix for element ids, so the two uses on different pages never clash. */
   idPrefix: string;
 };
@@ -40,6 +42,7 @@ export function ProviderKeyField({
   onBaseUrlChange,
   model,
   onModelChange,
+  useAccountKey = false,
   idPrefix,
 }: ProviderKeyFieldProps) {
   const [showKey, setShowKey] = React.useState(false);
@@ -159,7 +162,7 @@ export function ProviderKeyField({
       </div>
 
       {/* Base URL + model — only the Custom preset asks for these. */}
-      {preset.needsBaseUrl && (
+      {preset.needsBaseUrl && !useAccountKey && (
         <div className="space-y-1.5">
           <label htmlFor={`${idPrefix}-base-url`} className="text-xs font-semibold text-[var(--muted)]">
             Web address
@@ -211,65 +214,80 @@ export function ProviderKeyField({
         </p>
       </div>
 
-      {/* Key input */}
-      <div className="space-y-1.5">
-        <label htmlFor={`${idPrefix}-api-key`} className="text-xs font-semibold text-[var(--muted)]">
-          Your key
-        </label>
-        <div className="relative">
-          <input
-            id={`${idPrefix}-api-key`}
-            type={showKey ? "text" : "password"}
-            className="input pr-16 font-mono"
-            placeholder={preset.placeholder}
-            value={apiKey}
-            onChange={(e) => onApiKeyChange(e.target.value)}
-            autoComplete="new-password"
-          />
-          <button
-            type="button"
-            onClick={() => setShowKey((v) => !v)}
-            className="absolute right-2 top-1/2 -translate-y-1/2 min-h-8 text-xs text-[var(--muted)] hover:text-[var(--text)] px-2 py-1.5 rounded-sm"
-          >
-            {showKey ? "Hide" : "Show"}
-          </button>
-        </div>
-        <p className="text-xs text-[var(--muted)] leading-relaxed">
-          {preset.keyHelp}{" "}
-          {preset.keyUrl && (
-            <a
-              href={preset.keyUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="text-[var(--accent)] hover:underline"
-            >
-              Where to get a key
+      {useAccountKey ? (
+        <div className="space-y-1.5">
+          <span className="text-xs font-semibold text-[var(--muted)]">API key</span>
+          <p className="text-xs text-[var(--muted)] leading-relaxed">
+            Signed-in runs look for your {preset.label} key in{" "}
+            <a href="/dashboard/settings#ai-keys" className="text-[var(--accent)] hover:underline">
+              Settings → Your AI keys
             </a>
-          )}
-        </p>
-      </div>
-
-      {/* Check key */}
-      <div className="space-y-1.5">
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={handleCheck}
-          disabled={checking}
-        >
-          {checking && <Loader2 className="icon-xs mr-1.5 animate-spin" />}
-          Check key
-        </button>
-        {checking && (
-          <p className="status-line">Checking… some services take up to 30 seconds to answer.</p>
-        )}
-        {checkResult && (
-          <p className="status-line">
-            <span className={`lamp ${checkResult.ok ? "lamp-ok" : "lamp-danger"}`} />
-            {checkResult.message}
+            . Add it there if you have not saved it yet. The key is never added to this workflow.
           </p>
-        )}
-      </div>
+        </div>
+      ) : (
+        <>
+          {/* Key input */}
+          <div className="space-y-1.5">
+            <label htmlFor={`${idPrefix}-api-key`} className="text-xs font-semibold text-[var(--muted)]">
+              Your key
+            </label>
+            <div className="relative">
+              <input
+                id={`${idPrefix}-api-key`}
+                type={showKey ? "text" : "password"}
+                className="input pr-16 font-mono"
+                placeholder={preset.placeholder}
+                value={apiKey}
+                onChange={(e) => onApiKeyChange(e.target.value)}
+                autoComplete="new-password"
+              />
+              <button
+                type="button"
+                onClick={() => setShowKey((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-8 text-xs text-[var(--muted)] hover:text-[var(--text)] px-2 py-1.5 rounded-sm"
+              >
+                {showKey ? "Hide" : "Show"}
+              </button>
+            </div>
+            <p className="text-xs text-[var(--muted)] leading-relaxed">
+              {preset.keyHelp}{" "}
+              {preset.keyUrl && (
+                <a
+                  href={preset.keyUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[var(--accent)] hover:underline"
+                >
+                  Where to get a key
+                </a>
+              )}
+            </p>
+          </div>
+
+          {/* Check key */}
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleCheck}
+              disabled={checking}
+            >
+              {checking && <Loader2 className="icon-xs mr-1.5 animate-spin" />}
+              Check key
+            </button>
+            {checking && (
+              <p className="status-line">Checking… some services take up to 30 seconds to answer.</p>
+            )}
+            {checkResult && (
+              <p className="status-line">
+                <span className={`lamp ${checkResult.ok ? "lamp-ok" : "lamp-danger"}`} />
+                {checkResult.message}
+              </p>
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

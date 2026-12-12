@@ -2282,13 +2282,6 @@ function WorkflowBuilderInner() {
       return;
     }
     try {
-      // M5: a signed-in run can also bring the browser BYOK key — the
-      // signed-in branch of /api/execute accepts body.agentKey, and it
-      // wins over the agent's saved key for this run.
-      const byokKey = loadByokKey();
-      if (byokKey) {
-        setLogs((prev) => [...prev, `[Test] Using the key saved in this browser for this run.`]);
-      }
       const runBody: Record<string, unknown> = {
         agentId: savedId,
         input,
@@ -2296,7 +2289,6 @@ function WorkflowBuilderInner() {
         // draft test — it runs the draft on screen, never the live
         // snapshot, and the run is labelled Test in run history.
         test: true,
-        ...(byokKey ? { agentKey: byokKey } : {}),
       };
       // G6b: live per-step stream first (signed-in runs only); if it
       // drops or refuses, the single POST below runs the same workflow
@@ -3425,13 +3417,14 @@ function WorkflowBuilderInner() {
                 {(() => {
                   // M2/M3, D5(a): the step takes provider + key + model
                   // through the shared ProviderKeyField — no second key
-                  // field. The step stores a provider reference only
+                  // field. Signed-in steps use the provider key saved in
+                  // Settings; only guests can enter a browser-only key.
+                  // The step stores a provider reference only
                   // (config.llmProvider) and a model (config.model):
                   // never key material, so the workflow doc holds no
-                  // secret. The key typed here lives in this browser
-                  // only (the same BYOK store the welcome page uses)
-                  // and the Run button sends it with the run; Check key
-                  // tests it without saving it anywhere. Picking a
+                  // secret. The key typed by a guest lives in this
+                  // browser only and the Run button sends it with the
+                  // run; Check key tests it without saving it anywhere. Picking a
                   // provider here runs this step on that provider's
                   // stored key, even when the agent's key is another
                   // provider. No provider picked: the step uses the
@@ -3440,7 +3433,7 @@ function WorkflowBuilderInner() {
                     typeof selectedConfig.llmProvider === "string" && selectedConfig.llmProvider
                       ? selectedConfig.llmProvider
                       : "";
-                  const savedByok = loadByokKey();
+                  const savedByok = agentId ? null : loadByokKey();
                   const byokForStep =
                     savedByok && (!stepProvider || savedByok.provider === stepProvider)
                       ? savedByok
@@ -3475,14 +3468,17 @@ function WorkflowBuilderInner() {
                         onBaseUrlChange={(v) => saveStepKey(byokForStep?.key ?? "", v)}
                         model={typeof selectedConfig.model === "string" ? selectedConfig.model : ""}
                         onModelChange={(v) => updateSelectedConfig({ model: v || undefined })}
+                        useAccountKey={Boolean(agentId)}
                         idPrefix={`llm-${selectedNode.id}`}
                       />
-                      <p className="text-[10px] text-muted">
-                        Your key is kept only for this tab — it is cleared when this tab closes, and
-                        any script on this site could read it while the tab is open. It is sent when
-                        you press Run and is never saved in the workflow. For a Custom service, type
-                        the key first, then the web address.
-                      </p>
+                      {!agentId && (
+                        <p className="text-[10px] text-muted">
+                          Your key is kept only for this tab — it is cleared when this tab closes, and
+                          any script on this site could read it while the tab is open. It is sent when
+                          you press Run and is never saved in the workflow. For a Custom service, type
+                          the key first, then the web address.
+                        </p>
+                      )}
                     </>
                   );
                 })()}
