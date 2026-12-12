@@ -66,6 +66,7 @@ import * as analytics from '../analytics/handler'
 import * as billing from '../billing/handler'
 import * as contact from '../contact/handler'
 import * as execute from '../execute/handler'
+import * as supportChat from '../support-chat/handler'
 import * as keys from '../keys/handler'
 import * as credentials from '../credentials/handler'
 import * as credentialById from '../credentials/[id]/handler'
@@ -142,6 +143,9 @@ async function run(method: string, request: NextRequest, ctx: DispatchContext): 
         return method === 'POST' ? execute.stream(request) : methodNotAllowed()
       }
       if (rest.length === 0) return call(execute, method, request)
+      return notFound()
+    case 'support-chat':
+      if (rest.length === 0) return call(supportChat, method, request)
       return notFound()
     case 'keys':
       return call(keys, method, request)
