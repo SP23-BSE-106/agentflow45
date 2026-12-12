@@ -1,34 +1,31 @@
-# Stripe integration — SUPERSEDED
+# Stripe integration — one-time payments, no webhook
 
-This note is kept only so the old one is not followed by mistake. The
-checkout it describes was replaced by the code below. Do not follow the
-"values to replace" table from the old version: there is no `price_...`
-placeholder to replace, no `src/app/api/payments/checkout/route.ts`, and
-no `file:///d:/...` paths.
-
-## What the code does today
+## What the code does
 
 - Checkout lives in `src/app/api/payments/checkout/handler.ts`, reached
   through the payments catch-all (`src/app/api/payments/[[...path]]/`).
-- The price is inline `price_data`, fixed at `unit_amount: 1900` ($19 USD,
-  monthly). Client-supplied `line_items` are ignored by the fixed code.
-- `success_url` / `cancel_url` point at `/dashboard/payment`
-  (`?session_id={CHECKOUT_SESSION_ID}&success=true` /
-  `?canceled=true`), built from the `DOMAIN` environment variable.
-  Without `DOMAIN` they fall back to `http://localhost:3000`.
-- `verify-session` (`src/app/api/payments/verify-session/handler.ts`)
-  confirms the session with Stripe and grants Pro for 30 days.
-- The webhook (`src/app/api/payments/webhook/handler.ts`) handles
-  `checkout.session.completed`. It must fail closed without a signature
-  or secret, and must deduplicate by Stripe event id.
+- The server creates a fixed $19 USD one-time payment for 30 days of Pro.
+  Client-supplied modes and line items are ignored.
+- `success_url` / `cancel_url` point at `/dashboard/payment`. Local
+  development returns to the current app origin; production uses `DOMAIN`,
+  which must be the deployed app's absolute HTTP(S) URL.
+- The buyer must be signed in before checkout. On return,
+  `verify-session` retrieves the session with Stripe's secret key, checks
+  its payment status, amount, currency, and account owner, then grants
+  30 days of Pro.
+- No webhook or publishable key is required for hosted Checkout. The buyer
+  must return to the app for activation; if they do not, payment needs
+  manual verification.
+- Payments do not renew automatically. The buyer must purchase again after
+  the 30-day term to keep Pro access.
 
 ## Environment variables
 
 ```env
 STRIPE_SECRET_KEY=sk_test_...
-STRIPE_WEBHOOK_SECRET=whsec_...
-DOMAIN=http://localhost:3000
+DOMAIN=https://your-deployed-app.example.com
 ```
 
+The publishable key is not used by this server-created hosted Checkout flow.
 Use Stripe test keys and the test card `4242 4242 4242 4242` for demos.
 See the Stripe dashboard for keys: https://dashboard.stripe.com/test/apikeys

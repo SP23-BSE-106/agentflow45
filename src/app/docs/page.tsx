@@ -37,11 +37,11 @@ export default function DocsPage() {
   "executed": true,
   "agentId": "665f0c1e8b3f2a0012345678",
   "agentName": "Support Triage Agent",
-  "output": "The Pro plan costs $19 per month, paid through Stripe.",
+  "output": "Pro costs $19 for 30 days of access as a one-time Stripe payment.",
   "model": "openai/gpt-4o",
   "provider": "OpenRouter (GPT-4o)",
   "sources": [
-    { "text": "Pro costs $19 per month, paid through Stripe.", "similarity": 0.81 }
+    { "text": "Pro costs $19 for 30 days of access as a one-time Stripe payment.", "similarity": 0.81 }
   ],
   "executedAt": "2026-09-30T12:04:11.208Z"
 }`;

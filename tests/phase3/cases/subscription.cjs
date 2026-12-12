@@ -247,9 +247,10 @@ test('webhook: async payment success grants Pro like a completed checkout', asyn
     data: {
       object: {
         id: 'cs_test_async',
+        mode: 'payment',
         customer_details: { email: 'buyer@example.com' },
         customer: 'cus_test_1',
-        subscription: 'sub_test_1',
+        subscription: null,
         payment_status: 'paid',
         status: 'complete',
         amount_total: 1900,

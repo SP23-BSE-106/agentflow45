@@ -17,10 +17,10 @@ tests in `tests/phase3` are the check for the fixed behaviour:
       order is OpenRouter → NVIDIA → Hugging Face → Moonshot.
 - [ ] Mailtrap SMTP credentials (`MAILTRAP_*`) or working `SMTP_*`, so
       signup verification mail actually arrives.
-- [ ] Stripe **test** keys (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`)
-      and `DOMAIN` set to the deployed URL. Without `DOMAIN`, the
-      checkout success URL falls back to `http://localhost:3000` and the
-      paying user never returns to the app.
+- [ ] Stripe **test** secret key (`STRIPE_SECRET_KEY`) and `DOMAIN` set to
+      the deployed URL. This is a one-time $19 payment for 30 days of Pro;
+      the app verifies it on return, so no webhook or publishable key is
+      required for hosted Checkout.
 - [ ] Google OAuth client only if demoing Google sign-in
       (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
       `GOOGLE_REDIRECT_URI`).
@@ -75,11 +75,9 @@ tests in `tests/phase3` are the check for the fixed behaviour:
       `running`, `paused`, `cancelled`), and builder compile checks are
       recorded as `exec` successes. Do not quote the totals until the
       status mapping is fixed.
-- [ ] Stripe checkout in test mode, with `DOMAIN` set. The return lands
-      in the app and verify-session confirms it. On this copy
-      verify-session does not check the amount or the payer, and the
-      webhook accepts unsigned events — both fixed by P0-2/P0-3, pinned
-      by `tests/phase3/cases/stripe.cjs`.
+- [ ] Stripe one-time checkout in test mode, with `DOMAIN` set. Return to
+      the app so `verify-session` can confirm the payment and grant 30 days
+      of Pro; no webhook is configured or required.
 
 ## Honest-failure slide (show deliberately, once)
 

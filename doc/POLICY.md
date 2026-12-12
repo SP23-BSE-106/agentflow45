@@ -13,11 +13,12 @@ in-app Terms page (`src/app/terms/page.tsx`) states the same billing terms.
 
 ## Price and payment
 
-- Free plan: $0. Pro plan: $19 per month, charged in USD
+- Free plan: $0. Pro plan: $19 one-time for 30 days of access, charged in USD
   (`unit_amount: 1900` in `src/app/api/payments/checkout/handler.ts`).
   Enterprise has no price in the product; it routes to the contact page.
-- Payment is through Stripe only. There is no JazzCash, EasyPaisa, cash on
-  delivery, or manual payment path, and no transaction-ID approval flow.
+- Payment is through Stripe only. Each purchase is one-time and does not
+  auto-renew; buyers must purchase again after 30 days. There is no JazzCash,
+  EasyPaisa, cash on delivery, or transaction-ID approval flow.
 - New verified accounts get a 90-day free trial (`trialEndsAt` is set 90 days
   out at email verification).
 
@@ -25,9 +26,8 @@ in-app Terms page (`src/app/terms/page.tsx`) states the same billing terms.
 
 - The code has no refund flow: no refund endpoint and no Stripe refund call
   exists in `src/`. AgentFlow does not issue refunds.
-- The code has no in-app subscription-cancel flow either. A Pro subscription
-  bought through Stripe runs to the end of the paid 30-day period recorded
-  as `subscriptionEndsAt`.
+- The code has no refund or cancellation flow. Each one-time Pro purchase
+  runs to the end of its paid 30-day period recorded as `subscriptionEndsAt`.
 
 ## Uploads and RAG
 

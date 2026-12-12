@@ -57,11 +57,10 @@ export default function TermsPage() {
           <div className="border-t border-[var(--border)] pt-6">
             <h2 className="mb-2 text-base font-semibold text-[var(--text)]">5. Billing</h2>
             <p>
-              The Pro plan costs $19 per month, charged in USD through Stripe
-              only. There is no JazzCash, EasyPaisa, cash on delivery, or
-              manual payment path. New verified accounts get a 90-day free
-              trial. AgentFlow does not issue refunds: a Pro subscription runs
-              to the end of its paid 30-day period.
+              Pro costs $19 USD as a one-time Stripe payment for 30 days of
+              access. It does not renew automatically; make another purchase
+              to continue after the paid period. New verified accounts get a
+              90-day free trial. AgentFlow does not issue refunds.
             </p>
           </div>
 

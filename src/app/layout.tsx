@@ -25,7 +25,7 @@ export default function RootLayout({
     <html lang="en" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
-        {/* Optional, non-blocking IBM Plex load (media="print" swap): the
+        {/* Optional IBM Plex load: the
             --font-sans / --font-mono stacks in globals.css stand alone
             if this never arrives. */}
         <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -36,12 +36,7 @@ export default function RootLayout({
           id="plex-fonts"
           rel="stylesheet"
           href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
-          media="print"
-        />
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `(function(){var l=document.getElementById("plex-fonts");if(!l)return;var go=function(){l.media="all";};if(l.sheet){go();}else{l.addEventListener("load",go);}})();`,
-          }}
+          media="all"
         />
       </head>
       <body className="min-h-full flex flex-col">
