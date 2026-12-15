@@ -293,6 +293,7 @@ test('generate: template response also carries a fidelity report', async () => {
 // ─── File scoping (R2.2 / R5.1) ───────────────────────────────────────────
 
 const DOC_ID = 'cccccccccccccccccccccccc'
+const DOC_B_ID = 'eeeeeeeeeeeeeeeeeeeeeeee'
 const UNKNOWN_DOC_ID = 'dddddddddddddddddddddddd'
 
 async function seedDocument(id, userId) {
@@ -313,8 +314,27 @@ test('generate: verified documentId lands on the rag node config', async () => {
   assert.strictEqual(body.source, 'ai', JSON.stringify(body))
   const rag = body.workflow.nodes.find((n) => n.type === 'rag')
   assert.strictEqual(rag.config.documentId, DOC_ID, JSON.stringify(body.workflow.nodes))
+  assert.deepStrictEqual(rag.config.documentIds, [DOC_ID])
   assert.deepStrictEqual(body.documents, { scoped: [DOC_ID], missing: [] })
   assert.strictEqual(body.warning, undefined, JSON.stringify(body))
+})
+
+test('generate: all verified selected documents are scoped on the rag node', async () => {
+  await seedDocument(DOC_ID, jwtFake.USER_A_ID)
+  await seedDocument(DOC_B_ID, jwtFake.USER_A_ID)
+  llmFake.__setText(DOC_WORKFLOW_COMPACT)
+  const { body } = await postGenerate(DOC_PROMPT, { documentIds: [DOC_ID, DOC_B_ID] })
+  const rag = body.workflow.nodes.find((n) => n.type === 'rag')
+  assert.deepStrictEqual(rag.config.documentIds, [DOC_ID, DOC_B_ID])
+  assert.deepStrictEqual(body.documents, { scoped: [DOC_ID, DOC_B_ID], missing: [] })
+})
+
+test('generate: an explicit empty selection stays scoped to no documents', async () => {
+  llmFake.__setText(DOC_WORKFLOW_COMPACT)
+  const { body } = await postGenerate(DOC_PROMPT, { documentIds: [] })
+  const rag = body.workflow.nodes.find((n) => n.type === 'rag')
+  assert.deepStrictEqual(rag.config.documentIds, [])
+  assert.strictEqual(rag.config.documentId, undefined)
 })
 
 test('generate: a rag node with no model config still ships as {topK: 3}', async () => {

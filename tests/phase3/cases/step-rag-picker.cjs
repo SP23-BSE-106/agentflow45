@@ -129,6 +129,36 @@ test('step-rag: rag node with a picked documentId answers only from that documen
   assert.ok(!result.state.includes('Returns are free'), `scoped answer leaked the other document: ${result.state}`)
 })
 
+test('step-rag: selected documentIds limit the RAG node to the checked files', async () => {
+  const e0 = embeddingsFake.__basisVector(0)
+  await seedChunk('The refund window is seven days.', e0, DOC_A_ID)
+  await seedChunk('Returns are free within thirty days.', e0, DOC_B_ID)
+  await seedChunk('The shipping fee is five dollars.', e0, '333333333333333333333333')
+  const result = await runWorkflowNode({
+    node: ragNode({ documentIds: [DOC_A_ID, DOC_B_ID], topK: 3 }),
+    userId: jwtFake.USER_A_ID,
+    input: 'What are the refund and return policies?',
+    originalInput: 'What are the refund and return policies?',
+    topK: 3,
+  })
+  assert.strictEqual(result.ok, true, `selected files RAG node failed: ${result.error || result.summary}`)
+  assert.ok(result.state.includes('seven days'), `first selected file missing: ${result.state}`)
+  assert.ok(result.state.includes('thirty days'), `second selected file missing: ${result.state}`)
+  assert.ok(!result.state.includes('five dollars'), `unselected file leaked into results: ${result.state}`)
+})
+
+test('step-rag: an explicit empty documentIds list does not search the whole base', async () => {
+  await seedChunk('The refund window is seven days.', embeddingsFake.__basisVector(0), DOC_A_ID)
+  const result = await runWorkflowNode({
+    node: ragNode({ documentIds: [], topK: 3 }),
+    userId: jwtFake.USER_A_ID,
+    input: 'What is the refund window?',
+    originalInput: 'What is the refund window?',
+    topK: 3,
+  })
+  assert.ok(!result.state.includes('seven days'), `empty selection leaked a file: ${result.state}`)
+})
+
 test('step-rag: GET /api/rag/upload lists documents for the picker', async () => {
   jwtFake.__setToken('tok-user-a')
   await seedDocument(DOC_A_ID, 'Refund policy.txt')
