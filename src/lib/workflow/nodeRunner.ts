@@ -1060,6 +1060,13 @@ async function runRagNode(node: WorkflowNode, userId: string, query: string, top
     const resolved = await resolveKbDocumentIds(userId, kbScope.knowledgeBaseId, kbScope.version)
     kbDocumentIds = resolved.documentIds
   }
+  // Agent creation stores an explicit list on its RAG node, including an
+  // empty list when no files were selected. That list takes precedence over
+  // the broader legacy or knowledge-base scopes.
+  const configuredDocumentIds = Array.isArray(node.config?.documentIds)
+    ? node.config.documentIds.filter((id): id is string => typeof id === 'string')
+    : undefined
+  const documentIds = configuredDocumentIds ?? kbDocumentIds
   // Support workflow (interface 10): when the state carries classifier
   // output, retrieve on its QUERY: line — not on the three lines as a
   // whole. Otherwise the state is used as-is, exactly as before.
@@ -1078,7 +1085,7 @@ async function runRagNode(node: WorkflowNode, userId: string, query: string, top
       queryVector,
       topK: effectiveTopK,
       documentId: scope,
-      ...(kbDocumentIds ? { documentIds: kbDocumentIds } : {}),
+      ...(documentIds !== undefined ? { documentIds } : {}),
     })
     hits = found.hits
   } catch (error) {
@@ -1097,10 +1104,11 @@ async function runRagNode(node: WorkflowNode, userId: string, query: string, top
     try {
       const db = await getDb()
       // AF-016: with a KB scope, "empty" means the selected KB/version
-      // holds no chunks — not the whole base.
+      // holds no chunks — not the whole base. An explicitly scoped agent
+      // also counts only its selected documents.
       emptyBase =
-        kbDocumentIds !== undefined
-          ? (await db.collection('rag_chunks').countDocuments({ userId, documentId: { $in: kbDocumentIds } })) === 0
+        documentIds !== undefined
+          ? (await db.collection('rag_chunks').countDocuments({ userId, documentId: { $in: documentIds } })) === 0
           : (await db.collection('rag_chunks').countDocuments({ userId })) === 0
     } catch {
       emptyBase = false

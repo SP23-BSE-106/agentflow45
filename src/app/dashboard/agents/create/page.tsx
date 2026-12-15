@@ -100,6 +100,18 @@ type UploadedDocument = {
   content?: string;
 };
 
+type SelectableDocument = {
+  id: string;
+  name: string;
+  documentId?: string;
+  content?: string;
+};
+
+type ExistingDocument = {
+  id: string;
+  name: string;
+};
+
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 const QUICK_TEMPLATES = [
@@ -233,11 +245,11 @@ export default function CreateAgentPage() {
   const [knowledgeBaseEnabled, setKnowledgeBaseEnabled] = React.useState(true);
   const [knowledgeBase, setKnowledgeBase] = React.useState("");
   const [uploadedDocuments, setUploadedDocuments] = React.useState<UploadedDocument[]>([]);
+  const [existingDocuments, setExistingDocuments] = React.useState<ExistingDocument[]>([]);
+  const [selectedDocumentIds, setSelectedDocumentIds] = React.useState<string[]>([]);
   const [uploadError, setUploadError] = React.useState<string | null>(null);
-  // Signed-in or guest, from the /api/agents check this page already
-  // makes (401 = guest). Null until that check settles; the upload path
-  // resolves it via /api/auth/me first rather than guessing. Guests never
-  // touch the upload API — it requires a session.
+  // Signed-in or guest from /api/auth/me. Null until that check settles;
+  // guests keep uploads browser-local and never call the upload API.
   const [signedIn, setSignedIn] = React.useState<boolean | null>(null);
   // Real stage status (R2.3): the current stage, plus the stages that
   // really finished. Nothing is ever shown as done unless it happened.
@@ -287,14 +299,35 @@ export default function CreateAgentPage() {
 
   React.useEffect(() => {
     let cancelled = false;
-    fetch("/api/agents", { credentials: "include" })
-      .then((res) => {
-        if (!cancelled) setSignedIn(res.ok);
-        return res.ok ? res.json() : [];
-      })
-      .then((list) => {
-        if (!cancelled && Array.isArray(list)) {
-          setExistingNames(list.map((a: { name?: string }) => cleanAgentName(a.name)).filter(Boolean));
+    Promise.all([
+      fetch("/api/agents", { credentials: "include" }),
+      fetch("/api/auth/me", { credentials: "include" }),
+    ])
+      .then(async ([agentsRes, authRes]) => {
+        const [agents, auth] = await Promise.all([
+          agentsRes.ok ? agentsRes.json() : [],
+          authRes.ok ? authRes.json() : null,
+        ]);
+        const isSignedIn = Boolean(auth?.user);
+        if (!cancelled) {
+          setSignedIn(isSignedIn);
+          if (Array.isArray(agents)) {
+            setExistingNames(agents.map((a: { name?: string }) => cleanAgentName(a.name)).filter(Boolean));
+          }
+        }
+        if (!isSignedIn) return;
+
+        const documentsRes = await fetch("/api/rag/upload", { credentials: "include" });
+        if (!documentsRes.ok) return;
+        const documentsData = await documentsRes.json();
+        if (!cancelled && Array.isArray(documentsData.documents)) {
+          setExistingDocuments(
+            documentsData.documents.filter(
+              (doc: ExistingDocument) =>
+                typeof doc.id === "string" &&
+                typeof doc.name === "string",
+            ),
+          );
         }
       })
       .catch(() => undefined);
@@ -340,6 +373,20 @@ export default function CreateAgentPage() {
 
   const cleanedName = cleanAgentName(agentName);
   const nameIsUsable = isUsableAgentName(cleanedName);
+  const selectableDocuments = React.useMemo(() => {
+    const documents = new Map<string, SelectableDocument>();
+    for (const doc of existingDocuments) {
+      documents.set(doc.id, { id: doc.id, documentId: doc.id, name: doc.name });
+    }
+    for (const doc of uploadedDocuments) {
+      if (doc.status === "embedded" && doc.documentId) {
+        documents.set(doc.documentId, { id: doc.documentId, documentId: doc.documentId, name: doc.name });
+      } else if (doc.status === "local" && doc.content) {
+        documents.set(doc.id, { id: doc.id, name: doc.name, content: doc.content });
+      }
+    }
+    return Array.from(documents.values());
+  }, [existingDocuments, uploadedDocuments]);
   const duplicateName =
     cleanedName.length === 0
       ? null
@@ -355,15 +402,16 @@ export default function CreateAgentPage() {
     setCompletedStages([]);
   }
 
-  // Resolve signed-in vs guest without touching the upload API: the
-  // /api/agents check above usually settled already; /api/auth/me is the
-  // fallback for an upload that arrives first.
+  // Resolve signed-in vs guest if an upload arrives before the initial
+  // authentication check settles.
   async function resolveSignedIn(): Promise<boolean> {
     if (signedIn !== null) return signedIn;
     try {
       const res = await fetch("/api/auth/me", { credentials: "include" });
-      setSignedIn(res.ok);
-      return res.ok;
+      const data = res.ok ? await res.json() : null;
+      const isSignedIn = Boolean(data?.user);
+      setSignedIn(isSignedIn);
+      return isSignedIn;
     } catch {
       setSignedIn(false);
       return false;
@@ -489,19 +537,20 @@ export default function CreateAgentPage() {
     setJobStage("building");
 
     try {
-      // Signed-in uploads are already in the knowledge base: the generate
-      // context names the document (id + name), never a second paste of
-      // its text. Guest uploads stay browser-local and are pasted as
-      // before, with the 4000-char cap.
-      const documentIds = uploadedDocuments
-        .filter((doc) => doc.status === "embedded" && doc.documentId)
-        .map((doc) => doc.documentId as string);
-      const guestDocs = uploadedDocuments.filter((doc) => doc.status === "local" && doc.content);
+      // Only checked server-side files are referenced by id; their text is
+      // never pasted into the prompt. Checked guest uploads stay browser-local
+      // and are pasted as before, with the 4000-char cap.
+      const selectedDocuments = selectableDocuments.filter((doc) => selectedDocumentIds.includes(doc.id));
+      const documentIds = selectedDocuments.flatMap((doc) => doc.documentId ? [doc.documentId] : []);
+      const guestDocs = selectedDocuments.filter(
+        (doc): doc is SelectableDocument & { content: string } =>
+          typeof doc.content === "string" && doc.content.length > 0,
+      );
       const baseContext = [
         knowledgeBaseEnabled && knowledgeBase.trim() ? `Knowledge base notes:\n${knowledgeBase.trim()}` : null,
         documentIds.length > 0
-          ? `Uploaded documents (already in your knowledge base):\n${uploadedDocuments
-              .filter((doc) => doc.status === "embedded" && doc.documentId)
+          ? `Selected documents (already in your files):\n${selectedDocuments
+              .filter((doc) => doc.documentId)
               .map((doc) => `- ${doc.name} (document id: ${doc.documentId})`)
               .join("\n")}`
           : null,
@@ -535,8 +584,7 @@ export default function CreateAgentPage() {
         setSavedByokLabel(maskedByokKey());
       }
       const byok = liveKey ?? loadByokKey();
-      const generateBody: Record<string, unknown> = { prompt: enrichedPrompt };
-      if (documentIds.length > 0) generateBody.documentIds = documentIds;
+      const generateBody: Record<string, unknown> = { prompt: enrichedPrompt, documentIds };
       if (byok?.key) {
         const agentKey: Record<string, string> = { provider: byok.provider, key: byok.key };
         if (byok.model) agentKey.model = byok.model;
@@ -908,7 +956,7 @@ export default function CreateAgentPage() {
                       onChange={(e) => setKnowledgeBaseEnabled(e.target.checked)}
                       className="h-3.5 w-3.5 accent-[var(--accent)]"
                     />
-                    Enable
+                    Use notes
                   </label>
                 </div>
                 <p className="text-[10px] text-[var(--muted)] leading-relaxed">
@@ -916,13 +964,68 @@ export default function CreateAgentPage() {
                   {signedIn === false
                     ? " Files are kept in this browser only, not in the knowledge base."
                     : signedIn === true
-                      ? " Signed-in files are added to your files and linked to this agent — no need to upload them again."
+                      ? " Check the files this agent should be allowed to search. Unchecked files stay in Your files but are not linked to this agent."
                       : ""}
                 </p>
 
-                <p className="rounded-sm border border-dashed border-[var(--border-strong)] px-3 py-3 text-[10px] text-[var(--muted)]">
-                  Drop files in the upload area before building, so they can be used when the steps are made. Added files show under the upload area.
-                </p>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[10px] font-semibold text-[var(--muted)]">
+                      Choose which files this agent can use
+                    </p>
+                    {selectableDocuments.length > 0 && (
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          className="text-[10px] text-[var(--accent)] hover:underline"
+                          onClick={() => setSelectedDocumentIds(selectableDocuments.map((doc) => doc.id))}
+                        >
+                          Select all
+                        </button>
+                        <button
+                          type="button"
+                          className="text-[10px] text-[var(--accent)] hover:underline"
+                          onClick={() => setSelectedDocumentIds([])}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {selectableDocuments.length === 0 ? (
+                    <p className="rounded-sm border border-dashed border-[var(--border-strong)] px-3 py-3 text-[10px] text-[var(--muted)]">
+                      No files available. Upload a file or add one from Your files.
+                    </p>
+                  ) : (
+                    <div className="max-h-48 space-y-1 overflow-y-auto rounded-sm border border-[var(--border)] p-2">
+                      {selectableDocuments.map((doc) => (
+                        <label key={doc.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 hover:bg-surface-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedDocumentIds.includes(doc.id)}
+                            onChange={(event) =>
+                              setSelectedDocumentIds((current) =>
+                                event.target.checked
+                                  ? [...current, doc.id]
+                                  : current.filter((id) => id !== doc.id),
+                              )
+                            }
+                            className="h-3.5 w-3.5 accent-[var(--accent)]"
+                          />
+                          <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text)]" title={doc.name}>
+                            {doc.name}
+                          </span>
+                          <span className="text-[9px] text-[var(--muted)]">
+                            {doc.content ? "This upload" : "Your files"}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  <p className="text-[10px] text-[var(--muted)]">
+                    Only checked files are linked to this agent. With none checked, it cannot search your files.
+                  </p>
+                </div>
 
                 {uploadError && <p className="text-[10px] text-[var(--danger)]">{uploadError}</p>}
 

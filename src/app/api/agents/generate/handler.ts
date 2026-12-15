@@ -124,6 +124,21 @@ interface DocumentScope {
   missing: string[]
 }
 
+function scopeWorkflowToDocuments(
+  workflow: WorkflowGraph,
+  documentIds?: string[],
+): WorkflowGraph {
+  const scopedWorkflow = scopeRagToDocument(workflow, documentIds?.[0])
+  if (documentIds === undefined) return scopedWorkflow
+
+  for (const node of scopedWorkflow.nodes) {
+    if (node.type === 'rag') {
+      node.config = { ...(node.config ?? {}), documentIds: [...documentIds] }
+    }
+  }
+  return scopedWorkflow
+}
+
 /**
  * Verify the requested document ids exist for the requesting user
  * (R5.1). Signed-in: DB lookup on `rag_documents` by _id + userId.
@@ -186,7 +201,7 @@ async function fallbackWorkflowResponse(
   documentsField?: DocumentScope,
   userId?: string,
 ) {
-  const workflow = scopeRagToDocument(buildMockWorkflow(prompt), scopedDocumentId)
+  const workflow = scopeWorkflowToDocuments(buildMockWorkflow(prompt), documentsField?.scoped)
   ensureRagDefaults(workflow)
   const { stripped } = stripPlaceholderApiUrls(workflow)
   const persona = templatePersona(prompt)
@@ -498,7 +513,7 @@ export async function POST(request: NextRequest) {
   const docScope = await verifyDocumentIds(documentIds, signedIn ? userId : undefined)
   const scopedDocumentId = docScope.scoped[0]
   const documentsField: DocumentScope | undefined =
-    documentIds.length > 0 ? { scoped: docScope.scoped, missing: docScope.missing } : undefined
+    Array.isArray(body?.documentIds) ? { scoped: docScope.scoped, missing: docScope.missing } : undefined
   const documentWarning =
     docScope.missing.length > 0
       ? `Document ids not found for this account and left unlinked: ${docScope.missing.join(', ')}.`
@@ -512,7 +527,7 @@ export async function POST(request: NextRequest) {
   if (useMock) {
     // Simulate model thinking time
     await new Promise((r) => setTimeout(r, 2500))
-    const workflow = scopeRagToDocument(buildMockWorkflow(prompt), scopedDocumentId)
+    const workflow = scopeWorkflowToDocuments(buildMockWorkflow(prompt), documentsField?.scoped)
     ensureRagDefaults(workflow)
     const { stripped } = stripPlaceholderApiUrls(workflow)
     const persona = templatePersona(prompt)
@@ -741,7 +756,7 @@ export async function POST(request: NextRequest) {
     return fallbackWorkflowResponse(prompt, result.error, scopedDocumentId, docScope.missing, documentsField, userId)
   }
 
-  const workflow = scopeRagToDocument(result.workflow, scopedDocumentId)
+  const workflow = scopeWorkflowToDocuments(result.workflow, documentsField?.scoped)
   ensureRagDefaults(workflow)
   // F1: a placeholder api URL is stripped to the honest '' shape and
   // named in the warning string (appended, not replacing the fidelity
