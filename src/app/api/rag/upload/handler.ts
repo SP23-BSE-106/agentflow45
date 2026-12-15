@@ -3,7 +3,7 @@ import { ObjectId } from 'mongodb'
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
 import { chunkText } from '@/lib/rag/chunker'
-import { generateEmbeddings, EMBEDDING_MODEL, EMBEDDING_DIMENSION, getEmbeddingModelState, warmUpEmbeddingModel, embeddingModelNotReadyBody, EMBEDDING_MODEL_RETRY_AFTER_SECONDS } from '@/lib/rag/embeddings'
+import { generateEmbeddings, EMBEDDING_MODEL, EMBEDDING_DIMENSION } from '@/lib/rag/embeddings'
 import { kickOffIndexBuild } from '@/lib/rag/vectorStore'
 import { encryptChunkText, decryptChunkText, hashChunkTokens } from '@/lib/rag/chunkCrypto'
 import { errorResponse } from '@/lib/api/errors'
@@ -241,21 +241,6 @@ export async function POST(req: NextRequest) {
         { error: `Document produces ${textChunks.length} chunks, over the maximum of ${MAX_UPLOAD_CHUNKS}. Split it into smaller documents.` },
         { status: 413 },
       )
-    }
-
-    // H12: if the embedding model is still downloading (fresh environment),
-    // answer an honest retryable 503 — never a 500, never a fake success.
-    // A cold/failed state re-kicks the load, so the client's retry finds a
-    // model that is ready or closer to ready.
-    {
-      const model = getEmbeddingModelState()
-      if (model.state !== 'ready') {
-        if (model.state === 'cold' || model.state === 'failed') warmUpEmbeddingModel()
-        return NextResponse.json(embeddingModelNotReadyBody(), {
-          status: 503,
-          headers: { 'Retry-After': String(EMBEDDING_MODEL_RETRY_AFTER_SECONDS) },
-        })
-      }
     }
 
     // The document id is minted up front; the row itself is inserted only
