@@ -1,0 +1,44 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/**
+ * `tsc` does not rewrite the `@/` path alias the app uses (tsconfig
+ * `paths`), so the compiled Phase 0 test output would fail with
+ * MODULE_NOT_FOUND on every `@/lib/...` import. This step rewrites those
+ * requires in the compiled files under tests/phase0/out to relative paths.
+ * Source files are never touched.
+ */
+const outDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'out')
+const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src')
+
+function* jsFiles(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) yield* jsFiles(full)
+    else if (entry.name.endsWith('.js')) yield full
+  }
+}
+
+let rewritten = 0
+for (const file of jsFiles(outDir)) {
+  const text = fs.readFileSync(file, 'utf8')
+  const next = text.replace(/require\("@\/([^"]+)"\)/g, (_match, spec) => {
+    // A spec may name a directory (e.g. @/lib/nodes/schemas -> src/lib/nodes/schemas/index.ts).
+    // Blindly appending `.js` breaks those: require("../nodes/schemas.js") never falls
+    // back to schemas/index.js. Resolve against the source tree first.
+    const suffix = fs.existsSync(path.join(srcRoot, `${spec}.ts`))
+      ? '.js'
+      : fs.existsSync(path.join(srcRoot, spec, 'index.ts'))
+        ? '/index.js'
+        : '.js'
+    const target = path.join(outDir, 'src', `${spec}${suffix}`)
+    let rel = path.relative(path.dirname(file), target)
+    if (!rel.startsWith('.')) rel = `./${rel}`
+    rewritten += 1
+    return `require("${rel}")`
+  })
+  if (next !== text) fs.writeFileSync(file, next)
+}
+
+console.log(`Rewrote ${rewritten} @/ require(s) in compiled Phase 0 test output.`)
