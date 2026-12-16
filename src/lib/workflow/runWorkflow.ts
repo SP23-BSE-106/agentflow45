@@ -828,7 +828,32 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
     return { ...result, output, runId }
   }
 
-  const chunkCount = await db.collection('rag_chunks').countDocuments({ userId })
+  // File scoping (2026-12-16): even without a graph, an agent reads
+  // only the files selected for it (its rag steps' documentIds /
+  // documentId). No selection = no files, never the whole library;
+  // whole-library only on an explicit 'all'/'default' choice.
+  const agentDocScope = ((): string[] | undefined => {
+    const nodes = Array.isArray(agent.workflow?.nodes) ? agent.workflow.nodes : []
+    const ids = new Set<string>()
+    const agentFiles = (agent as { documentIds?: unknown }).documentIds
+    if (Array.isArray(agentFiles)) {
+      for (const id of agentFiles) if (typeof id === 'string' && id) ids.add(id)
+    }
+    for (const node of nodes) {
+      if (node?.type !== 'rag') continue
+      const config = (node.config ?? {}) as Record<string, unknown>
+      if (Array.isArray(config.documentIds)) {
+        for (const id of config.documentIds) if (typeof id === 'string' && id) ids.add(id)
+      }
+      const single = typeof config.documentId === 'string' ? config.documentId.trim() : ''
+      if (single && ['all', 'default'].includes(single.toLowerCase())) return undefined
+      if (single) ids.add(single)
+    }
+    return [...ids]
+  })()
+  const chunkCount = await db
+    .collection('rag_chunks')
+    .countDocuments(agentDocScope ? { userId, documentId: { $in: agentDocScope } } : { userId })
   if (chunkCount === 0) {
     return record({
       ok: true,
@@ -847,7 +872,7 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
   let context = ''
   try {
     const queryVector = await generateEmbedding(question)
-    const { hits } = await searchChunks({ userId, queryVector, topK: effectiveTopK })
+    const { hits } = await searchChunks({ userId, queryVector, topK: effectiveTopK, ...(agentDocScope ? { documentIds: agentDocScope } : {}) })
     const grounded = filterGroundedHits(hits)
     if (grounded.length === 0) {
       return record({

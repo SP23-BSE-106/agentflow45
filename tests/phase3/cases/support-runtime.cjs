@@ -111,7 +111,7 @@ function supportGraph() {
       node('ca', 'Route A: Policy?', 'condition', { expression: POLICY_EXPRESSION, route: 'A' }),
       node('cb', 'Route B: Product?', 'condition', { expression: "state contains 'CATEGORY: general product questions'", route: 'B' }),
       node('cc', 'Route C: Technical?', 'condition', { expression: "state contains 'CATEGORY: technical support'", route: 'C' }),
-      node('r', 'Retrieve Context', 'rag'),
+      node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
       node('a', 'Answer Writer', 'llm', { role: 'answer', systemPrompt: 'Answer helpfully.' }),
       node('cl', 'Ask to Clarify', 'llm', { systemPrompt: 'Ask the user to clarify their question.' }),
       node('o', 'Return Answer', 'output'),
@@ -450,7 +450,7 @@ test('rag: classifier-shaped state retrieves on the QUERY line and names the doc
   const docId = await seedDoc('Refund Policy', 'Refunds are issued within 7 days of purchase.', embeddingsFake.__basisVector(0))
   const runContext = {}
   const result = await runWorkflowNode({
-    node: node('r', 'Retrieve Context', 'rag'),
+    node: node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
     userId: USER,
     input: classifierText('refunds', 'refund policy window'),
     originalInput: 'What is your refund policy?',

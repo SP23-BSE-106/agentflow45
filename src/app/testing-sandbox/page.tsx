@@ -165,6 +165,10 @@ function TestingSandboxInner() {
   const [kbUploadBusy, setKbUploadBusy] = React.useState(false);
   const [kbUploadMessage, setKbUploadMessage] = React.useState<string | null>(null);
   const [kbClearBusy, setKbClearBusy] = React.useState(false);
+  // Detach-only (2026-12-16): removing files from this test never
+  // deletes them from Your Files. While detached, file chat is scoped
+  // to no documents; uploading or re-attaching restores access.
+  const [filesDetached, setFilesDetached] = React.useState(false);
 
   // ── Chat between agents (Lane F) ──────────────────────────────────
   // Additive state only: nothing here touches the single-agent flow.
@@ -376,28 +380,12 @@ function TestingSandboxInner() {
     }
   }, []);
 
-  const handleKbClear = async () => {
-    if (!window.confirm('Delete ALL your files?')) return;
-    setKbClearBusy(true);
-    setKbUploadMessage(null);
-    try {
-      const res = await fetch('/api/rag/upload', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ all: true }),
-        credentials: 'include',
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Failed to clear knowledge base');
-      await refreshKbStatus();
-      setKbUploadMessage('✓ Your files are cleared — ready to add more');
-      setTimeout(() => setKbUploadMessage(null), 4000);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setKbUploadMessage(`✗ Clear failed: ${message}`);
-    } finally {
-      setKbClearBusy(false);
-    }
+  const handleKbClear = () => {
+    // Detach from this test session only — NO delete call. The files
+    // stay in Your Files; real deletion happens only there.
+    setFilesDetached(true);
+    setKbUploadMessage('✓ Files removed from this test only — they are still in Your Files');
+    setTimeout(() => setKbUploadMessage(null), 4000);
   };
 
   // Same upload as before, now fed by the DropZone instead of the hidden
@@ -421,6 +409,7 @@ function TestingSandboxInner() {
 
       if (res.ok) {
         const data = await res.json();
+        setFilesDetached(false);
         setKbUploadMessage(`✓ Added "${data.fileName}" (${data.totalChunks} pieces)`);
         // Refresh KB status
         await refreshKbStatus();
@@ -791,7 +780,7 @@ function TestingSandboxInner() {
       const chatRes = await fetch("/api/rag/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, topK: 3 }),
+        body: JSON.stringify({ question, topK: 3, ...(filesDetached ? { documentIds: [] } : {}) }),
         credentials: "include",
       });
 
@@ -1410,15 +1399,26 @@ function TestingSandboxInner() {
                   compact
                   testId="sandbox-dropzone"
                 />
-                {kbStatus && kbStatus.chunks > 0 && (
+                {kbStatus && kbStatus.chunks > 0 && !filesDetached && (
                   <button
                     onClick={handleKbClear}
                     disabled={kbUploadBusy || kbClearBusy}
                     className="btn btn-danger w-full"
                   >
-                    {kbClearBusy ? 'Clearing…' : 'Clear all'}
+                    Remove files from this test
                   </button>
                 )}
+                {filesDetached && (
+                  <button
+                    onClick={() => setFilesDetached(false)}
+                    className="btn w-full"
+                  >
+                    Use my files in this test again
+                  </button>
+                )}
+                <p className="text-[10px] leading-relaxed text-muted">
+                  Removing files here only detaches them from this test. To delete a file for good, use Your Files.
+                </p>
                 {kbUploadMessage && (
                   <div className={kbUploadMessage.startsWith('✓') ? 'notice' : 'notice-danger'}>
                     {kbUploadMessage}

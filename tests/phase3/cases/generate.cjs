@@ -133,14 +133,15 @@ test('generate: compact AI workflow with rag ships as source ai, expanded', asyn
   assert.strictEqual(body.workflow.nodes[1].config.topK, 3)
 })
 
-test('generate: document question without a rag node falls back to template', async () => {
+test('generate: document question without a rag node is repaired and ships as ai', async () => {
+  // Repair-first (2026-12-16): insert the your-files step, keep the AI agent.
   llmFake.__setText(DOC_WORKFLOW_NO_RAG)
   const { body } = await postGenerate(DOC_PROMPT)
-  assert.strictEqual(body.source, 'template', JSON.stringify(body))
-  assert.strictEqual(body._mock, true)
-  assert.ok(String(body.warning).includes('no rag node'), JSON.stringify(body))
-  // The fallback template for a document prompt carries a rag node.
+  assert.strictEqual(body.source, 'ai', JSON.stringify(body))
+  assert.ok(String(body.warning).includes('your-files step'), JSON.stringify(body))
   assert.ok(body.workflow.nodes.some((n) => n.type === 'rag'), JSON.stringify(body.workflow.nodes))
+  const rag = body.workflow.nodes.find((n) => n.type === 'rag')
+  assert.deepStrictEqual(rag.config.documentIds, [], 'no files selected = no file access')
 })
 
 test('generate: non-document prompt without a rag node still ships as ai', async () => {
@@ -273,12 +274,12 @@ test('generate: template warning names dropped and added steps from the fidelity
   // so the api step is missing from the template workflow too.
   // D6 (Job 2): the template is now the full support shape with a
   // condition chain, so 'condition' is present and only 'api' is missing.
-  assert.deepStrictEqual(body.fidelity.missing, ['api'])
-  // D6 (Job 2): the template is now the full support shape, so its rag
-  // node is an added step too (the old template had no RAG at all).
-  assert.deepStrictEqual(body.fidelity.extra, ['llm', 'rag'])
-  assert.ok(String(body.warning).includes('Dropped requested steps: api.'), JSON.stringify(body))
-  assert.ok(String(body.warning).includes('Added steps not requested: llm, rag.'), JSON.stringify(body))
+  // Bug 4 (2026-12-16): an email prompt gets the email sample, not the
+  // support shape — condition and api are both missing from it.
+  assert.deepStrictEqual(body.fidelity.missing, ['condition', 'api'])
+  assert.deepStrictEqual(body.fidelity.extra, ['llm'])
+  assert.ok(String(body.warning).includes('Dropped requested steps: condition, api.'), JSON.stringify(body))
+  assert.ok(String(body.warning).includes('Added steps not requested: llm.'), JSON.stringify(body))
 })
 
 test('generate: template response also carries a fidelity report', async () => {
@@ -286,8 +287,9 @@ test('generate: template response also carries a fidelity report', async () => {
   const { body } = await postGenerate('Do something odd.')
   assert.strictEqual(body.source, 'template', JSON.stringify(body))
   assert.deepStrictEqual(body.fidelity.requested, ['trigger', 'output'])
-  assert.deepStrictEqual(body.fidelity.extra, ['rag', 'llm'])
-  assert.ok(String(body.warning).includes('Added steps not requested: rag, llm.'), JSON.stringify(body))
+  // Bug 4: no keyword match gets the small chat sample, not support/faq.
+  assert.deepStrictEqual(body.fidelity.extra, ['llm'])
+  assert.ok(String(body.warning).includes('Added steps not requested: llm.'), JSON.stringify(body))
 })
 
 // ─── File scoping (R2.2 / R5.1) ───────────────────────────────────────────

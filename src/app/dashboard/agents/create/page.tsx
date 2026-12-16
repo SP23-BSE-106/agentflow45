@@ -486,6 +486,13 @@ export default function CreateAgentPage() {
             doc.id === localId ? { ...doc, status: "embedded", documentId: String(data.documentId) } : doc,
           ),
         );
+        // A file added while creating THIS agent is selected for this
+        // agent only (2026-12-16): the agent reads exactly the ticked
+        // files, never the whole library. Unticking detaches it from
+        // the agent; the file itself stays in Your Files.
+        setSelectedDocumentIds((prev) =>
+          prev.includes(String(data.documentId)) ? prev : [...prev, String(data.documentId)],
+        );
       } catch (error) {
         setUploadedDocuments((prev) =>
           prev.map((doc) =>
@@ -500,8 +507,11 @@ export default function CreateAgentPage() {
     }
   };
 
+  // Detach only: removing a file from this agent never deletes it from
+  // Your Files — deletion happens only in the Files section.
   const removeDocument = (id: string) => {
     setUploadedDocuments((prev) => prev.filter((doc) => doc.id !== id));
+    setSelectedDocumentIds((prev) => prev.filter((docId) => docId !== id));
   };
 
   // ── Step 1 → Generate ──────────────────────────────────────────────────────
@@ -740,6 +750,9 @@ export default function CreateAgentPage() {
           llmProvider: provider,
           userApiKey: apiKey || undefined,
           status: "draft",
+          documentIds: selectableDocuments
+            .filter((doc) => selectedDocumentIds.includes(doc.id))
+            .flatMap((doc) => (doc.documentId ? [doc.documentId] : [])),
           tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
         }),
       });
@@ -1092,10 +1105,10 @@ export default function CreateAgentPage() {
                     <div className="flex items-start gap-3">
                       <AlertTriangle className="icon-sm shrink-0 mt-0.5" />
                       <div>
-                        <p className="text-xs font-semibold">Showing a practice version</p>
+                        <p className="text-xs font-semibold">Sample template — not built from your request</p>
                         <p className="text-[10px] text-[var(--muted)] mt-0.5 leading-relaxed">
                           {generateWarning ??
-                            "The AI service could not be reached, so this is a simple example made from the words in your description. To build a real agent, check the service is running and try again."}
+                            "The AI agent could not be generated this time, so this is only a starting structure to customize — not your finished agent. Check your AI key in Settings and generate again, or open it in the builder and make it yours (name, key, files, steps)."}
                         </p>
                       </div>
                     </div>
@@ -1218,7 +1231,7 @@ export default function CreateAgentPage() {
                   disabled={!nameIsUsable || Boolean(duplicateName) || saving}
                 >
                   {saving ? <Loader2 className="icon-xs mr-1.5 animate-spin" /> : <Save className="icon-xs mr-1.5" />}
-                  Save Agent
+                  {isMock ? "Save as draft" : "Save Agent"}
                 </button>
               </div>
               {saveError && (

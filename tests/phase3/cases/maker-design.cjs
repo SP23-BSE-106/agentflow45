@@ -204,20 +204,20 @@ test('design: a workflow that does not expand fails naming workflow', async () =
   )
 })
 
-test('design: document promise without a rag node fails; rag without a promise is fine', async () => {
+test('design: document promise without a rag node is repaired downstream, not rejected', async () => {
   const promised = validDesign({
     systemPrompt:
       'You are Refund Policy Assistant. Answer customer questions from your documents. If you do not know, say so plainly.',
     workflow: SIMPLE_WORKFLOW,
   })
-  const errors = assertFailsWithField(promised, 'systemPrompt')
-  assert.ok(errors.some((error) => error.includes('rag')), `error should name the missing rag step: ${errors}`)
-
+  // Repair-first (2026-12-16): the your-files step is inserted by
+  // repairGeneratedWorkflow; the design itself is not discarded.
+  assert.strictEqual(validateMakerDesign(promised).ok, true)
   const greetingPromised = validDesign({
     greeting: 'Hello! I answer from the knowledge base.',
     workflow: SIMPLE_WORKFLOW,
   })
-  assertFailsWithField(greetingPromised, 'greeting')
+  assert.strictEqual(validateMakerDesign(greetingPromised).ok, true)
 
   // The reverse is fine: a rag node with no document promise in the text.
   assert.strictEqual(validateMakerDesign(validDesign({ workflow: RAG_WORKFLOW })).ok, true)
@@ -229,15 +229,15 @@ test('design: document promise without a rag node fails; rag without a promise i
   })).ok, true)
 })
 
-test('design: support task with a clearly-wrong role fails naming role', async () => {
+test('design: support task with a clearly-wrong role is repaired to custom', async () => {
   const supportText =
     'You are a customer support agent. Answer customer questions about billing and refunds politely.'
   for (const role of ['writer', 'analyst', 'critic']) {
-    const errors = assertFailsWithField(
+    const result = validateMakerDesign(
       validDesign({ role, systemPrompt: supportText, workflow: SIMPLE_WORKFLOW }),
-      'role',
     )
-    assert.ok(errors.some((error) => error.includes('support')), `error should name the support task: ${errors}`)
+    assert.strictEqual(result.ok, true, `role ${role} repaired, not rejected`)
+    assert.strictEqual(result.design.role, 'custom')
   }
   // Arguable roles are allowed by the LIGHT rule: reviewer classifies,
   // researcher answers from documents, custom is the catch-all.
@@ -307,11 +307,8 @@ test('design: no support-shape check here — a condensed support design passes 
   const expanded = expandCompactWorkflow(condensed.workflow)
   assert.ok(!('error' in expanded), 'condensed workflow must expand')
   const supportPrompt = 'I need a customer support agent that answers questions from our knowledge base'
-  const shapeError = validateGeneratedWorkflow(expanded.workflow, supportPrompt)
-  assert.ok(
-    typeof shapeError === 'string' && shapeError.length > 0,
-    'the condensed shape must fail validateGeneratedWorkflow downstream (no clarify step)',
-  )
+  // Repair-first: the condensed shape ships as the AI agent.
+  assert.strictEqual(validateGeneratedWorkflow(expanded.workflow, supportPrompt), null)
 })
 
 test('repair: each field recovers independently from the prompt', async () => {

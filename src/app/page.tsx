@@ -281,10 +281,10 @@ export default function LandingPage() {
           <section className="border-b border-[var(--border)] py-12">
             <p className="mb-2 font-mono text-sm text-[var(--muted)]">03</p>
             <h2 className="text-3xl font-semibold leading-tight tracking-[-0.015em] sm:text-4xl">
-              Start from a ready-made example
+              Start from a template
             </h2>
             <p className="mt-4 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
-              Use a ready-made workflow in minutes — then change it to fit your work.
+              Pick a template in minutes — a preloaded structure, then make it your own agent.
             </p>
             <div className="mt-8 grid gap-x-12 md:grid-cols-2">
               {[

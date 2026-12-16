@@ -45,7 +45,7 @@ function sixNodeGraph(conditionExpression, apiUrl) {
   return {
     nodes: [
       { id: 'n-input', name: 'Input', type: 'trigger', description: 'entry point' },
-      { id: 'n-rag', name: 'RAG', type: 'rag', description: 'retrieve' },
+      { id: 'n-rag', name: 'RAG', type: 'rag', description: 'retrieve', config: { documentId: 'all' } },
       { id: 'n-llm', name: 'LLM', type: 'llm', description: 'answer', config: { systemPrompt: 'Answer using the context.' } },
       { id: 'n-api', name: 'API', type: 'api', description: 'fetch', config: { url: apiUrl } },
       { id: 'n-cond', name: 'Condition', type: 'condition', description: 'branch', config: { expression: conditionExpression } },
@@ -275,7 +275,7 @@ test('guest: a file-search step fails honestly in the trace — guests have no f
     name: 'Guest workflow',
     nodes: [
       { id: 'g-input', name: 'Input', type: 'trigger', description: 'entry point' },
-      { id: 'g-rag', name: 'RAG', type: 'rag', description: 'retrieve' },
+      { id: 'g-rag', name: 'RAG', type: 'rag', description: 'retrieve', config: { documentId: 'all' } },
       { id: 'g-output', name: 'Output', type: 'output', description: 'return' },
     ],
     edges: [

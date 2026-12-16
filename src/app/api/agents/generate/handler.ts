@@ -13,6 +13,7 @@ import { listCredentials } from '@/lib/credentials/store'
 import { requiredIntegrationsFor } from '@/lib/templates/store'
 import {
   validateGeneratedWorkflow,
+  repairGeneratedWorkflow,
   expandCompactWorkflow,
   GENERATE_MAX_TOKENS,
   GENERATE_MAKER_SYSTEM_PROMPT,
@@ -92,7 +93,11 @@ function selectTemplate(prompt: string) {
     score: template.keywords.reduce((total, keyword) => total + (lower.includes(keyword) ? 2 : 0), 0),
   })).sort((a, b) => b.score - a.score)
 
-  return scored[0]?.template ?? WORKFLOW_TEMPLATES[0]
+  // No keyword match: a small generic sample, never the support shape.
+  if (!scored[0] || scored[0].score === 0) {
+    return WORKFLOW_TEMPLATES.find((template) => template.id === 'chat-assistant') ?? WORKFLOW_TEMPLATES[0]
+  }
+  return scored[0].template
 }
 
 function buildMockWorkflow(prompt: string): WorkflowGraph {
@@ -109,11 +114,11 @@ function buildMockWorkflow(prompt: string): WorkflowGraph {
   // Copy the template graph so the caller receives a fresh object and the
   // shared template stays immutable.
   const graph = JSON.parse(JSON.stringify(selected.graph)) as WorkflowGraph
-  const customName = agentName.trim() || selected.name
+  void agentName
   return {
     // @ts-expect-error — name/description are extra convenience fields
-    name: customName,
-    description: `Generated from the "${selected.name}" pattern for: "${prompt.slice(0, 80)}${prompt.length > 80 ? '…' : ''}".`,
+    name: `Sample: ${selected.name}`,
+    description: `Sample template "${selected.name}" — not built from your request. Shown because the AI agent could not be generated this time.`,
     nodes: graph.nodes,
     edges: graph.edges,
   }
@@ -128,15 +133,21 @@ function scopeWorkflowToDocuments(
   workflow: WorkflowGraph,
   documentIds?: string[],
 ): WorkflowGraph {
-  const scopedWorkflow = scopeRagToDocument(workflow, documentIds?.[0])
-  if (documentIds === undefined) return scopedWorkflow
-
-  for (const node of scopedWorkflow.nodes) {
-    if (node.type === 'rag') {
-      node.config = { ...(node.config ?? {}), documentIds: [...documentIds] }
-    }
+  // File scoping (2026-12-16): an agent may only read the files
+  // explicitly selected for it. Absent selection means NO files
+  // (documentIds: []), never the owner's whole library. Every rag node
+  // is stamped with the exact selected list; a stale/model-emitted
+  // documentId outside the selection is removed.
+  const selected = documentIds ?? []
+  for (const node of workflow.nodes) {
+    if (node.type !== 'rag') continue
+    const config: Record<string, unknown> = { ...(node.config ?? {}), documentIds: [...selected] }
+    if (selected.length > 0) config.documentId = selected[0]
+    else delete config.documentId
+    delete config.ragIndex
+    node.config = config
   }
-  return scopedWorkflow
+  return workflow
 }
 
 /**
@@ -201,7 +212,7 @@ async function fallbackWorkflowResponse(
   documentsField?: DocumentScope,
   userId?: string,
 ) {
-  const workflow = scopeWorkflowToDocuments(buildMockWorkflow(prompt), documentsField?.scoped)
+  const workflow = scopeWorkflowToDocuments(buildMockWorkflow(prompt), documentsField?.scoped ?? (scopedDocumentId ? [scopedDocumentId] : []))
   ensureRagDefaults(workflow)
   const { stripped } = stripPlaceholderApiUrls(workflow)
   const persona = templatePersona(prompt)
@@ -528,8 +539,9 @@ export async function POST(request: NextRequest) {
     : []
   const docScope = await verifyDocumentIds(documentIds, signedIn ? userId : undefined)
   const scopedDocumentId = docScope.scoped[0]
-  const documentsField: DocumentScope | undefined =
-    Array.isArray(body?.documentIds) ? { scoped: docScope.scoped, missing: docScope.missing } : undefined
+  // Always present: no selection is an explicit empty scope, so the
+  // response (and the saved agent) can never imply whole-library access.
+  const documentsField: DocumentScope = { scoped: docScope.scoped, missing: docScope.missing }
   const documentWarning =
     docScope.missing.length > 0
       ? `Document ids not found for this account and left unlinked: ${docScope.missing.join(', ')}.`
@@ -543,7 +555,7 @@ export async function POST(request: NextRequest) {
   if (useMock) {
     // Simulate model thinking time
     await new Promise((r) => setTimeout(r, 2500))
-    const workflow = scopeWorkflowToDocuments(buildMockWorkflow(prompt), documentsField?.scoped)
+    const workflow = scopeWorkflowToDocuments(buildMockWorkflow(prompt), documentsField.scoped)
     ensureRagDefaults(workflow)
     const { stripped } = stripPlaceholderApiUrls(workflow)
     const persona = templatePersona(prompt)
@@ -765,13 +777,18 @@ export async function POST(request: NextRequest) {
     // Either way a broken AI workflow never reaches the user as source 'ai':
     // it falls back to the template with the reason, exactly like a failed
     // inference does.
-    const graphError = validateGeneratedWorkflow(workflow, prompt, docScope.scoped)
+    // Repair-first (2026-12-16): missing support/document steps and
+    // hallucinated document ids are fixed deterministically instead of
+    // discarding the AI agent for a practice version. Only a genuinely
+    // broken graph still errors here.
+    const repaired = repairGeneratedWorkflow(workflow, prompt, docScope.scoped)
+    const graphError = validateGeneratedWorkflow(repaired.workflow, prompt, docScope.scoped)
     if (graphError) {
       console.warn('[generate] AI workflow failed validation — using fallback workflow.', graphError)
       return { error: graphError }
     }
 
-    return { workflow, design, persona, repairedFields }
+    return { workflow: repaired.workflow, design, persona, repairedFields, repairs: repaired.repairs }
   }
 
   // Agent-to-agent (Job 3, Phase 1): the caller's own agents (id + name)
@@ -796,7 +813,7 @@ export async function POST(request: NextRequest) {
     return fallbackWorkflowResponse(prompt, result.error, scopedDocumentId, docScope.missing, documentsField, userId)
   }
 
-  const workflow = scopeWorkflowToDocuments(result.workflow, documentsField?.scoped)
+  const workflow = scopeWorkflowToDocuments(result.workflow, documentsField.scoped)
   ensureRagDefaults(workflow)
   // F1: a placeholder api URL is stripped to the honest '' shape and
   // named in the warning string (appended, not replacing the fidelity
@@ -846,6 +863,9 @@ export async function POST(request: NextRequest) {
   }
   const warningParts: string[] = []
   if (keyFailoverNotice) warningParts.push(keyFailoverNotice)
+  if (result.repairs && result.repairs.length > 0) {
+    warningParts.push(`Your AI agent was kept and fixed up: ${result.repairs.join('; ')}.`)
+  }
   if (fidelityHasMismatch(fidelity)) {
     warningParts.push(
       `The generated workflow does not match every requested step. ${fidelityGapText(fidelity)}`,
@@ -872,7 +892,7 @@ export async function POST(request: NextRequest) {
     // The design's persona travels with the workflow, so the create
     // page can show it for review/edit before save. It comes from the
     // LLM's own design (field-repaired), never from the model's
-    // workflow JSON, whose llm systemPrompt stays a ≤12-word task
+    // workflow JSON, whose llm systemPrompt stays a ≤20-word task
     // phrase (generate.ts).
     persona,
     missingCredentials: await missingCredentialsFor(userId, prunedWorkflow),
