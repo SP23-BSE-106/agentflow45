@@ -274,6 +274,11 @@ export async function POST(request: NextRequest) {
       webhookSecret: crypto.randomBytes(32).toString('hex'),
       status,
       tags: Array.isArray(tags) ? tags : [],
+      // Files selected for this agent only (2026-12-16). Empty/absent =
+      // the agent reads no files, never the whole library.
+      documentIds: Array.isArray(body.documentIds)
+        ? body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [],
       workflowVersion: 1,
       ...(createSchedule ? { schedule: createSchedule } : {}),
       // P1-1: the orchestrator's critic lookup, budgets and

@@ -56,7 +56,7 @@ function ragGraph() {
   return {
     nodes: [
       node('t', 'Start', 'trigger'),
-      node('r', 'Retrieve Context', 'rag'),
+      node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
       node('l', 'Answer Writer', 'llm', { systemPrompt: 'Answer briefly.' }),
       node('o', 'Return Answer', 'output'),
     ],
@@ -246,9 +246,9 @@ test('grounding-complete: node path end-to-end — invented citation is recorded
 // ── No-graph path: runWorkflow with no saved workflow ────────────────────
 
 test('grounding-complete: no-graph path — real citation stays grounded and the run row records the check', async () => {
-  await seedGroundedBase()
+  const billingId = await seedGroundedBase()
   llmFake.__setText('Billing is monthly.\n\nSource: Billing Policy')
-  const agentId = await seedAgent(null)
+  const agentId = await seedAgent(null, { documentIds: [billingId] })
   const result = await runWorkflow({ db: dbFake.__db, userId: USER, agentId, input: 'What is the billing cycle?' })
   assert.strictEqual(result.ok, true)
   assert.strictEqual(result.grounded, true, JSON.stringify(result))
@@ -267,9 +267,9 @@ test('grounding-complete: no-graph path — invented citation is flagged grounde
   // PROOF the verification call is live: with the call removed, this
   // path returns `grounded: true` unconditionally, so the first
   // assertion fails.
-  await seedGroundedBase()
+  const billingId = await seedGroundedBase()
   llmFake.__setText('Refunds take thirty days.\n\nSource: Secret Refund Rules')
-  const agentId = await seedAgent(null)
+  const agentId = await seedAgent(null, { documentIds: [billingId] })
   const result = await runWorkflow({ db: dbFake.__db, userId: USER, agentId, input: 'What is the refund window?' })
   assert.strictEqual(result.ok, true, 'the answer is returned — it is flagged, not failed')
   assert.strictEqual(result.grounded, false, JSON.stringify(result))
@@ -293,7 +293,7 @@ test('grounding-complete: no-graph path — no-documents and no-relevant-chunks 
 
   // Documents exist but none relevant: same honest refusal.
   await seedChunk('A completely unrelated chunk.', embeddingsFake.__basisVector(1), 'doc-unrelated')
-  const unrelatedAgentId = await seedAgent(null)
+  const unrelatedAgentId = await seedAgent(null, { documentIds: ['doc-unrelated'] })
   const unrelated = await runWorkflow({ db: dbFake.__db, userId: USER, agentId: unrelatedAgentId, input: 'What is the refund window?' })
   assert.strictEqual(unrelated.ok, true)
   assert.strictEqual(unrelated.output, NO_RELEVANT_DOCUMENTS_MESSAGE)
@@ -303,7 +303,7 @@ test('grounding-complete: no-graph path — no-documents and no-relevant-chunks 
 
 test('grounding-complete: node path — RAG with no documents still skips honestly (refusal unchanged)', async () => {
   const result = await runWorkflowNode({
-    node: node('r', 'Retrieve Context', 'rag'),
+    node: node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
     agent: null,
     userId: USER,
     input: 'What is the refund window?',

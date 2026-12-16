@@ -179,6 +179,13 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}))
     const { question } = body
     const topK = parseTopK(body.topK, 3)
+    // File scoping (2026-12-16): when the caller names a document scope
+    // (an agent's selected files, or [] after detaching files from a
+    // test), retrieval is limited to exactly those documents. Absent
+    // scope keeps this endpoint's whole-library "Your files" behaviour.
+    const documentScope: string[] | undefined = Array.isArray(body.documentIds)
+      ? body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+      : undefined
 
     if (!question || !question.trim()) {
       return NextResponse.json({ error: 'Question is required' }, { status: 400 })
@@ -222,7 +229,7 @@ export async function POST(req: NextRequest) {
       ? await loadRecentRunStepsContext(db, userId)
       : { text: '', runsUsed: 0, stepsUsed: 0 }
 
-    const chunkCount = await db.collection('rag_chunks').countDocuments({ userId })
+    const chunkCount = await db.collection('rag_chunks').countDocuments(documentScope ? { userId, documentId: { $in: documentScope } } : { userId })
 
     // ── Empty knowledge base: refuse before any embedding or LLM call ───
     // Unless the run record itself answers: a run-summary question with
@@ -265,7 +272,7 @@ export async function POST(req: NextRequest) {
     if (chunkCount > 0 && embeddingReady) {
     try {
       const queryVector = await generateEmbedding(question)
-      const outcome = await searchChunks({ userId, queryVector, topK })
+      const outcome = await searchChunks({ userId, queryVector, topK, ...(documentScope ? { documentIds: documentScope } : {}) })
       engine = outcome.engine
       retrievedCount = outcome.hits.length
       const grounded = filterGroundedHits(outcome.hits)

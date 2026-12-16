@@ -164,7 +164,7 @@ export function BillingSection() {
               <span className="text-xs text-[var(--muted)]"> / 90 Days</span>
             </div>
           </div>
-          <p className="text-xs text-[var(--muted)] mb-4">Make up to 10 agents, use the step-by-step builder, and start from ready-made templates — free for 90 days.</p>
+          <p className="text-xs text-[var(--muted)] mb-4">Make up to 10 agents, use the step-by-step builder, and start from templates — free for 90 days.</p>
           <ul className="space-y-2 text-xs text-[var(--muted)] mb-6">
             <li className="flex items-center gap-2"><Check className="icon-sm text-[var(--accent)]" /> Create up to 10 AI agents</li>
             <li className="flex items-center gap-2"><Check className="icon-sm text-[var(--accent)]" /> Step-by-step builder</li>

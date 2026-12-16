@@ -3303,7 +3303,22 @@ function WorkflowBuilderInner() {
           in-flow section as the helper below. */}
       {filesPanelOpen && (
         <div className="flex max-h-[45%] shrink-0 flex-col">
-          <FilesPanel onClose={() => setFilesPanelOpen(false)} />
+          <FilesPanel
+            onClose={() => setFilesPanelOpen(false)}
+            onDetachDocument={(documentId) =>
+              setNodes((nds) =>
+                nds.map((n) => {
+                  const config = { ...((n.data?.config ?? {}) as Record<string, unknown>) };
+                  if (Array.isArray(config.documentIds)) {
+                    config.documentIds = (config.documentIds as unknown[]).filter((id) => id !== documentId);
+                  }
+                  if (config.documentId === documentId) config.documentId = undefined;
+                  if (config.ragIndex === documentId) config.ragIndex = undefined;
+                  return { ...n, data: { ...n.data, config } };
+                }),
+              )
+            }
+          />
         </div>
       )}
       <div className="flex-1 min-h-0 flex flex-col">{renderHelperPanel()}</div>
@@ -3582,7 +3597,9 @@ function WorkflowBuilderInner() {
                     }
                     // The linked document: a real id in documentId wins;
                     // a non-sentinel legacy ragIndex is honoured too.
-                    // 'all' / 'default' / absent all mean the whole base.
+                    // File scoping (2026-12-16): absent/empty means NO
+                    // files for this agent; only an explicit 'all' /
+                    // 'default' sentinel searches the whole library.
                     const linkedId =
                       typeof selectedConfig.documentId === 'string' && selectedConfig.documentId.trim()
                         ? selectedConfig.documentId.trim()
@@ -3596,28 +3613,45 @@ function WorkflowBuilderInner() {
                     const effectiveId = linkedId ?? legacyId
                     const linkedDoc = effectiveId && cache.docs ? cache.docs.find((d) => d.id === effectiveId) : undefined
                     const linkedMissing = Boolean(effectiveId && cache.docs && !linkedDoc)
+                    const selectedIds = Array.isArray(selectedConfig.documentIds)
+                      ? (selectedConfig.documentIds as unknown[]).filter((id): id is string => typeof id === 'string')
+                      : []
+                    const explicitAll =
+                      !effectiveId &&
+                      (legacyIndex.toLowerCase() === 'all' || legacyIndex.toLowerCase() === 'default')
                     const status = cache.guest
-                      ? 'Log in to pick a single file — guests search all uploaded files.'
-                      : effectiveId && linkedDoc
-                        ? `Searching only "${linkedDoc.name}" (${linkedDoc.chunks} passages).`
-                        : linkedMissing
-                          ? 'That file is no longer in your files — this step will find nothing until you pick another file or unlink it.'
-                          : cache.error
-                            ? `Could not load your files (${cache.error})`
-                            : !cache.docs
-                              ? 'Loading your files…'
-                              : 'Everything you have uploaded is searched.'
+                      ? 'Log in to pick files for this agent.'
+                      : selectedIds.length > 1
+                        ? `Searching only the ${selectedIds.length} files selected for this agent.`
+                        : effectiveId && linkedDoc
+                          ? `Searching only "${linkedDoc.name}" (${linkedDoc.chunks} passages).`
+                          : linkedMissing
+                            ? 'That file is no longer in your files — this step will find nothing until you pick another file or detach it.'
+                            : explicitAll
+                              ? 'Everything you have uploaded is searched (you chose all files).'
+                              : cache.error
+                                ? `Could not load your files (${cache.error})`
+                                : !cache.docs
+                                  ? 'Loading your files…'
+                                  : 'No files selected — this agent cannot read your files until you pick one.'
                     return (
                       <>
                         <select
-                          value={effectiveId ?? ''}
+                          value={effectiveId ?? (explicitAll ? 'all' : '')}
                           onChange={(e) => {
                             const v = e.target.value
-                            updateSelectedConfig({ documentId: v || undefined, ragIndex: undefined })
+                            if (v === 'all') {
+                              updateSelectedConfig({ documentId: 'all', ragIndex: undefined, documentIds: undefined })
+                            } else if (v) {
+                              updateSelectedConfig({ documentId: v, ragIndex: undefined, documentIds: [v] })
+                            } else {
+                              updateSelectedConfig({ documentId: undefined, ragIndex: undefined, documentIds: [] })
+                            }
                           }}
                           className="select w-full text-xs"
                         >
-                          <option value="">All your files</option>
+                          <option value="">No files (agent reads nothing)</option>
+                          <option value="all">All your files</option>
                           {cache.docs
                             ? cache.docs.map((d) => (
                                 <option key={d.id} value={d.id}>
@@ -3635,10 +3669,10 @@ function WorkflowBuilderInner() {
                         {effectiveId ? (
                           <button
                             type="button"
-                            onClick={() => updateSelectedConfig({ documentId: undefined, ragIndex: undefined })}
+                            onClick={() => updateSelectedConfig({ documentId: undefined, ragIndex: undefined, documentIds: [] })}
                             className="text-[10px] font-semibold text-[var(--accent)] underline"
                           >
-                            Unlink document — search all files
+                            Detach from this agent (file stays in Your Files)
                           </button>
                         ) : null}
                         {cache.docs || cache.error ? (

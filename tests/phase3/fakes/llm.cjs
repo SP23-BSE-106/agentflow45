@@ -10,6 +10,7 @@
 let calls = []
 let cannedText = 'TEST-LLM-ANSWER'
 let cannedOk = true
+let textQueue = []
 
 async function chatCompletion(options) {
   // Merge-time fidelity (FFU B-M1): the real module prefers a non-empty
@@ -33,7 +34,8 @@ async function chatCompletion(options) {
       failures: [{ provider: 'test-provider', message: 'API key is not configured.' }],
     }
   }
-  return { ok: true, text: cannedText, model: 'test-model', provider: 'test-provider' }
+  const text = textQueue.length > 0 ? textQueue.shift() : cannedText
+  return { ok: true, text, model: 'test-model', provider: 'test-provider' }
 }
 
 function inferenceEndpoints() {
@@ -54,6 +56,12 @@ function __setText(text) {
   cannedText = text
 }
 
+// Queue of canned replies, consumed one per call (quality-retry cases:
+// first design weak, second design proper). Falls back to cannedText.
+function __setTextQueue(texts) {
+  textQueue = [...texts]
+}
+
 function __setOk(ok) {
   cannedOk = ok
 }
@@ -62,6 +70,7 @@ function __reset() {
   calls = []
   cannedText = 'TEST-LLM-ANSWER'
   cannedOk = true
+  textQueue = []
 }
 
 // The always-on critic (R1) evaluates every generated content node's
@@ -78,4 +87,4 @@ function isCriticCall(call) {
 // humanise a test failure read it (llm-test, test-key).
 const PER_PROVIDER_TIMEOUT_MS = 12000
 
-module.exports = { chatCompletion, inferenceEndpoints, hasInferenceProvider, PER_PROVIDER_TIMEOUT_MS, __calls, __setText, __setOk, __reset, isCriticCall }
+module.exports = { chatCompletion, inferenceEndpoints, hasInferenceProvider, PER_PROVIDER_TIMEOUT_MS, __calls, __setText, __setTextQueue, __setOk, __reset, isCriticCall }

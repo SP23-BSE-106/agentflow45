@@ -184,10 +184,10 @@ export default function TemplateBrowser() {
         <div className="space-y-1">
           <h2 className="font-h1 font-bold text-[var(--text)] flex items-center gap-2">
             <LayoutTemplate className="icon-lg text-[var(--accent)]" />
-            Ready-made agents
+            Templates
           </h2>
           <p className="text-xs text-muted">
-            Pick one to start from. Installing copies it into your own agents, ready for you to change.
+            A template is only a preloaded structure to build from — not a finished agent. Starting from one copies the structure into your drafts; make it yours (name, key, files, steps) before running it.
           </p>
         </div>
         <div className="max-w-xs w-full relative">
@@ -233,7 +233,7 @@ export default function TemplateBrowser() {
       {installed && (
         <div className="border border-[var(--border)] rounded p-4 space-y-2">
           <p className="text-sm font-semibold text-[var(--text)]">
-            Installed “{installed.templateName}” as “{installed.agentName}”.
+            Structure “{installed.templateName}” copied as draft “{installed.agentName}” — now make it your own agent.
           </p>
           {installed.warning && <p className="text-xs text-muted leading-relaxed">{installed.warning}</p>}
           <Button size="sm" className="min-h-[44px]" onClick={openInBuilder}>
@@ -297,7 +297,7 @@ export default function TemplateBrowser() {
                 </span>
                 <Button size="sm" className="min-h-[44px]" onClick={() => install(temp)} disabled={installingId === temp.id}>
                   <Download className="icon-xs mr-1.5" />
-                  {installingId === temp.id ? 'Installing…' : 'Use this one'}
+                  {installingId === temp.id ? 'Copying template…' : 'Use this template'}
                 </Button>
               </div>
             </div>

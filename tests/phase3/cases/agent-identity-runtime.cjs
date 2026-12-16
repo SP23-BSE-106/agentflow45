@@ -82,7 +82,7 @@ function ragGraph() {
   return {
     nodes: [
       node('t', 'Start', 'trigger'),
-      node('r', 'Retrieve Context', 'rag'),
+      node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
       node('l', 'Answer Writer', 'llm', { systemPrompt: 'Answer briefly.' }),
       node('o', 'Return Answer', 'output'),
     ],
@@ -110,7 +110,7 @@ function itemRagGraph() {
     nodes: [
       node('t', 'Start', 'trigger'),
       node('c', 'Pass', 'code', { code: 'return items;' }),
-      node('r', 'Retrieve Context', 'rag'),
+      node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
       node('l', 'Answer Writer', 'llm', { systemPrompt: 'Answer briefly.' }),
       node('o', 'Return Answer', 'output'),
     ],
@@ -296,7 +296,7 @@ test('identity A4(c): RAG with no documents is skipped, LLM answers from persona
 
 test('identity A4(c): a guest file-search step still fails honestly — guests never skip', async () => {
   const result = await runWorkflowNode({
-    node: node('r', 'Retrieve Context', 'rag'),
+    node: node('r', 'Retrieve Context', 'rag', { documentId: 'all' }),
     userId: 'guest',
     input: 'What is the refund window?',
   })

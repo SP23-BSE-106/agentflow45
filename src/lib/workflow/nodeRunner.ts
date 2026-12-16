@@ -1066,7 +1066,17 @@ async function runRagNode(node: WorkflowNode, userId: string, query: string, top
   const configuredDocumentIds = Array.isArray(node.config?.documentIds)
     ? node.config.documentIds.filter((id): id is string => typeof id === 'string')
     : undefined
-  const documentIds = configuredDocumentIds ?? kbDocumentIds
+  // File scoping (2026-12-16): no explicit selection means NO files,
+  // never the owner's whole library. Whole-library search happens only
+  // when the user explicitly chose it (documentId/ragIndex 'all' or
+  // 'default' sentinel in the builder) or picked a knowledge base.
+  const rawScope = configString(node.config ?? {}, 'documentId', 'ragIndex')
+  const explicitAll =
+    typeof rawScope === 'string' && ['all', 'default'].includes(rawScope.trim().toLowerCase())
+  const documentIds =
+    configuredDocumentIds ??
+    kbDocumentIds ??
+    (scope ? [scope] : explicitAll ? undefined : [])
   // Support workflow (interface 10): when the state carries classifier
   // output, retrieve on its QUERY: line — not on the three lines as a
   // whole. Otherwise the state is used as-is, exactly as before.

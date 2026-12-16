@@ -77,7 +77,7 @@ test('title: the rest of the shell routes', () => {
     ['/dashboard/rag', 'Your Files'],
     ['/dashboard/deployment', 'Make it live'],
     ['/dashboard/analytics', 'System Analytics'],
-    ['/dashboard/templates', 'Ready-made agents'],
+    ['/dashboard/templates', 'Templates'],
     ['/dashboard/billing', 'Billing'],
     ['/dashboard/payment', 'Payment'],
     ['/dashboard/credentials', 'Credentials'],

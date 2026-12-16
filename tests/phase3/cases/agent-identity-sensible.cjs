@@ -562,8 +562,8 @@ test('generate fallback: greeter via the template path ships no rag node', async
   assert.deepStrictEqual(nodeTypes(body.workflow), ['trigger', 'llm', 'output'])
   assert.deepStrictEqual(edgePairs(body.workflow), [['trigger_1', 'llm_1'], ['llm_1', 'output_1']])
   assertConnected(body.workflow, 'fallback greeter')
-  assert.ok(String(body.warning).includes('Removed'), JSON.stringify(body.warning))
-  assert.ok(String(body.warning).includes('(rag)'), JSON.stringify(body.warning))
+  // Bug 4: greeter gets the small chat sample — no rag step to remove.
+  assert.ok(String(body.workflow.name).startsWith('Sample:'), JSON.stringify(body.workflow.name))
   llmFake.__setOk(true)
 })
 
@@ -584,7 +584,7 @@ test('generate mock: greeter via the mock path ships no rag node', async () => {
     assert.strictEqual(body.source, 'template', JSON.stringify(body))
     assert.deepStrictEqual(nodeTypes(body.workflow), ['trigger', 'llm', 'output'])
     assertConnected(body.workflow, 'mock greeter')
-    assert.ok(String(body.warning).includes('(rag)'), JSON.stringify(body.warning))
+    assert.ok(String(body.workflow.name).startsWith('Sample:'), JSON.stringify(body.workflow.name))
   } finally {
     delete process.env.NEXT_PUBLIC_MOCK_LLM
   }

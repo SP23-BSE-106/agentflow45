@@ -22,8 +22,8 @@ import { isRecord } from '@/lib/guards'
  * (1042 → 375 → 28 tokens); a 1200-token request 402-retries to
  * ~325 tokens and the workflow JSON truncates mid-string, so every
  * generate fell back to the template. The compact schema below
- * (short ids, no per-node name/description, edges as [source, target]
- * pairs, llm systemPrompt capped at 12 words) puts a 4-node workflow
+ * (short ids, a 2-4 word step name per node, edges as [source, target]
+ * pairs, llm systemPrompt capped at 20 words) puts a 4-node workflow
  * at roughly 90–140 output tokens, so a 256-token budget fits a whole
  * workflow inside the ~300 tokens that were affordable at sweep end.
  *
@@ -60,8 +60,8 @@ export const GENERATE_MAX_TOKENS = 1024
  * Compact generate system prompt. Two deliberate shrinkages vs the old
  * prompt: (1) the worked example is one short inline shape instead of a
  * verbose multi-line JSON block, so the request itself costs fewer input
- * tokens; (2) nodes carry no name/description — the handler fills those
- * in from the node type — and edges are [source, target] pairs.
+ * tokens; (2) nodes carry only a short step name (no description) and
+ * edges are [source, target] pairs.
  *
  * The DOCUMENT RULE is the GAP-3 fix: a document question MUST get a
  * `rag` node. It is enforced twice — here in the prompt, and in
@@ -69,13 +69,13 @@ export const GENERATE_MAX_TOKENS = 1024
  * for a document question never ships as source 'ai'.
  */
 export const GENERATE_SYSTEM_PROMPT = `You are an AI workflow generator. Output ONLY raw JSON, no markdown, no explanation.
-Shape: {"workflow":{"nodes":[{"id":"t","type":"trigger"},{"id":"r","type":"rag","config":{"topK":3}},{"id":"l","type":"llm","config":{"systemPrompt":"Answer only from retrieved context."}},{"id":"o","type":"output"}],"edges":[["t","r"],["r","l"],["l","o"]]}}
-Node types: trigger, llm, rag, api, condition, output, webhook, schedule, manualTrigger, errorTrigger, formTrigger, executeWorkflowTrigger, code, set, httpRequest, if, switch, merge, splitInBatches, wait, respondToWebhook, executeWorkflow, ask. Node ids are short (t, l, r, o, c1). Omit name and description on every node. Keep each llm systemPrompt under 12 words. A condition node MUST have config.condition {"field":"state","operator":"contains","value":"..."} or config.expression 'state == "yes"'; compare only the state text or its length, no parentheses, no function calls. An api node MUST have a real config.url that the user gave in their instructions — never invent a URL; if the user gave no URL, leave the api node out. An httpRequest node MUST have a real config.url (one the user gave in their instructions — never invent one) and config.method ("GET" or "POST"); use it — not api — when the call needs a method, headers, or a body (config.headers {"Name":"value"}, config.body as a JSON string for POST). If the user gave no URL, leave the httpRequest node out too. An if node MUST have config.expression '$json.input == "yes"' or config.condition {"field":"input","operator":"==","value":"yes"}; the input text lives at $json.input — a bare 'state' is NOT allowed in if expressions (the if expression language only allows $json, $node, $input, $binary, $workflow, $now, $today, $vars, $jmespath, Math and the String/Number/Boolean/parseInt/parseFloat helpers). Its branches are the outgoing edges, first for true, last for false. A code node MUST have config.code with JavaScript that returns a new items array or mutates 'items' in place; each item is {json:{...}} and the input text is items[0].json.input — never items[0].text; no fetch, no process, no require. An executeWorkflow node asks another agent a question and uses that agent's answer as this step's result: it MUST have config.workflowName set to that agent's name exactly as the user wrote it (for example "billing agent") — never invent an id, never put an id in config.workflowId; the id is filled in from the user's own agents after generation, and the step is dropped if no such agent exists. Only emit an executeWorkflow node when the user asks to consult another agent (ASK-AGENT RULE below) — never add one unasked. REGISTRY STEPS (use only when the user asks for that behaviour): a switch node MUST have config.rules as a list of {"field","operator","value","output":"output0"|"output1"|"default"} (first match wins, no match goes to default); a merge node MUST have config.mode "append" or "combine"; a splitInBatches node MUST have config.batchSize (a number, e.g. 10); a wait node MUST have config.resumeKind "time" (with config.amount + config.unit "seconds"|"minutes"|"hours"|"days", or config.resumeAt as a date-time) or "webhook" or "form"; a set node MUST have config.values as a JSON object of fields to set (values may use {{ $json.field }}); a respondToWebhook node MUST have config.statusCode (e.g. 200) and config.body; an ask node MUST have config.to set to a teammate's role or name exactly as the user wrote it and config.text as the question — use it ONLY for a mid-run question to a teammate already on the team, never as the way to consult another agent (that is always executeWorkflow, ASK-AGENT RULE below); a schedule node starts the flow on a repeating schedule and needs no config; webhook, manualTrigger, errorTrigger, formTrigger and executeWorkflowTrigger start the flow and need no config (a webhook/form start is only the entry — the flow still needs its working steps after it). When the user names no specific steps, prefer trigger → llm → output; add a condition only when the task genuinely branches.
+Shape: {"workflow":{"nodes":[{"id":"t","name":"Receive Question","type":"trigger"},{"id":"r","name":"Search My Files","type":"rag","config":{"topK":3}},{"id":"l","name":"Answer From Files","type":"llm","config":{"systemPrompt":"Answer only from the retrieved file context, citing sources."}},{"id":"o","name":"Return Answer","type":"output"}],"edges":[["t","r"],["r","l"],["l","o"]]}}
+Node types: trigger, llm, rag, api, condition, output, webhook, schedule, manualTrigger, errorTrigger, formTrigger, executeWorkflowTrigger, code, set, httpRequest, if, switch, merge, splitInBatches, wait, respondToWebhook, executeWorkflow, ask. Node ids are short (t, l, r, o, c1). Give every node a short "name" (2-4 words) naming THIS step's job in THIS agent (for example "Summarise Email", "Check Refund Policy", "Draft Report") — never the bare node type, never the same name twice. Omit description. Each llm systemPrompt is that step's own instruction, specific to this request, at most 20 words — never generic filler like "Answer the user." A condition node MUST have config.condition {"field":"state","operator":"contains","value":"..."} or config.expression 'state == "yes"'; compare only the state text or its length, no parentheses, no function calls. An api node MUST have a real config.url that the user gave in their instructions — never invent a URL; if the user gave no URL, leave the api node out. An httpRequest node MUST have a real config.url (one the user gave in their instructions — never invent one) and config.method ("GET" or "POST"); use it — not api — when the call needs a method, headers, or a body (config.headers {"Name":"value"}, config.body as a JSON string for POST). If the user gave no URL, leave the httpRequest node out too. An if node MUST have config.expression '$json.input == "yes"' or config.condition {"field":"input","operator":"==","value":"yes"}; the input text lives at $json.input — a bare 'state' is NOT allowed in if expressions (the if expression language only allows $json, $node, $input, $binary, $workflow, $now, $today, $vars, $jmespath, Math and the String/Number/Boolean/parseInt/parseFloat helpers). Its branches are the outgoing edges, first for true, last for false. A code node MUST have config.code with JavaScript that returns a new items array or mutates 'items' in place; each item is {json:{...}} and the input text is items[0].json.input — never items[0].text; no fetch, no process, no require. An executeWorkflow node asks another agent a question and uses that agent's answer as this step's result: it MUST have config.workflowName set to that agent's name exactly as the user wrote it (for example "billing agent") — never invent an id, never put an id in config.workflowId; the id is filled in from the user's own agents after generation, and the step is dropped if no such agent exists. Only emit an executeWorkflow node when the user asks to consult another agent (ASK-AGENT RULE below) — never add one unasked. REGISTRY STEPS (use only when the user asks for that behaviour): a switch node MUST have config.rules as a list of {"field","operator","value","output":"output0"|"output1"|"default"} (first match wins, no match goes to default); a merge node MUST have config.mode "append" or "combine"; a splitInBatches node MUST have config.batchSize (a number, e.g. 10); a wait node MUST have config.resumeKind "time" (with config.amount + config.unit "seconds"|"minutes"|"hours"|"days", or config.resumeAt as a date-time) or "webhook" or "form"; a set node MUST have config.values as a JSON object of fields to set (values may use {{ $json.field }}); a respondToWebhook node MUST have config.statusCode (e.g. 200) and config.body; an ask node MUST have config.to set to a teammate's role or name exactly as the user wrote it and config.text as the question — use it ONLY for a mid-run question to a teammate already on the team, never as the way to consult another agent (that is always executeWorkflow, ASK-AGENT RULE below); a schedule node starts the flow on a repeating schedule and needs no config; webhook, manualTrigger, errorTrigger, formTrigger and executeWorkflowTrigger start the flow and need no config (a webhook/form start is only the entry — the flow still needs its working steps after it). Size the workflow by the DESIGN LOGIC rule below.
 NO-APPROVAL RULE: human approvals no longer exist — the agent does the work himself and completes the run on its own. When the user asks for approval, or to be asked before sending ("ask me before sending", "approve before sending"), do NOT insert a wait node, do NOT pause the run, and do NOT add any approval step: build the send step as asked and let the run complete on its own.
 ASK-AGENT RULE: when the user asks to consult another agent ("ask the billing agent about refunds", "ask the support agent whether…", "check with the refunds agent"), emit exactly one executeWorkflow node for each agent named, with config.workflowName set to that agent's name exactly as the user wrote it. The step's input is the workflow state (the user's question as it stands at that step), and its result is that agent's answer. Do not add any other step for the consultation itself — no extra llm node to "ask" and no api node to "call" the other agent.
-INTENT: Build exactly the steps the user asked for, in the order they asked for them. Use exactly the steps the user asked for. Do not add a step the user did not ask for. Do not drop a step the user asked for.
+DESIGN LOGIC — you are the designer, not a template filler. First work out from the request: the goal, what comes in, what must go out, which distinct jobs happen in between, where a real decision changes the path, and whether files/knowledge or a named outside service are truly involved. Then select nodes for THAT logic: one llm step per distinct job (understand/classify, retrieve, draft, check, format are different jobs — never crush a multi-job request into one generic llm step); a condition/if/switch only where the request has a real decision with different paths; a rag node only when the agent must answer from the user's files or knowledge; api/httpRequest steps only for a service or URL the user actually named; code/set/merge/splitInBatches steps only when data must be transformed, combined, or processed in batches. Size follows complexity: a simple one-job request is trigger → llm → output (3-4 nodes); a multi-job request gets one step per job (typically 5-9 nodes); never pad with steps that do no real work, and never reuse a fixed shape for different requests — different requests must produce visibly different agents. Order steps so each step's output feeds the next. If the user named specific steps, include every one of them in their order; steps they did not name are added only when this logic needs them, and a step the logic does not need is left out even if a similar agent would have it.
 DOCUMENT RULE: if the user asks about documents, files, uploads, knowledge, FAQs, manuals or policies — answering from their own documents — you MUST include exactly one rag node between trigger and llm. A workflow without it is rejected.
-SUPPORT RULE: when the user asks for a customer-support agent that answers questions from a knowledge base (greeting, suggested questions, intent classification, routing, RAG answers with citations), emit the support shape: trigger → greet llm (config.role "greet") → suggest llm (config.role "suggest") → classify llm (config.role "classify", systemPrompt "Classify the support request. Reply with exactly these three lines and nothing else: CATEGORY: <one of: billing, refunds, free trials, pricing/subscription plans, company policies, account/subscription issues, general product questions, technical support, other/unknown> KB_NEEDED: yes|no QUERY: <search query>") → a chain of condition nodes, one per label, each config.condition {"field":"state","operator":"contains","value":"CATEGORY: <label>"} with config.route "A" for the six policy labels, "B" for general product questions, "C" for technical support, each true edge to the rag node and each false edge to the next condition, the last false edge to a clarify llm node → rag → answer llm (config.role "answer", cite "Source: <document name>", refuse honestly when nothing was retrieved) → output; the clarify llm node also connects to output. Legacy node types only, unless the user also asks to consult another agent (ASK-AGENT RULE above) — then add exactly one executeWorkflow node to the shape, with config.workflowName set to that agent's name as written. A support workflow without the four role markers is rejected.`
+SUPPORT RULE: when the user asks for a customer-support agent that answers questions from a knowledge base (greeting, suggested questions, intent classification, routing, RAG answers with citations), emit the support shape: trigger → greet llm (config.role "greet") → suggest llm (config.role "suggest") → classify llm (config.role "classify", systemPrompt "Classify the support request. Reply with exactly these three lines and nothing else: CATEGORY: <one of: billing, refunds, free trials, pricing/subscription plans, company policies, account/subscription issues, general product questions, technical support, other/unknown> KB_NEEDED: yes|no QUERY: <search query>") → a chain of condition nodes, one per label, each config.condition {"field":"state","operator":"contains","value":"CATEGORY: <label>"} with config.route "A" for the six policy labels, "B" for general product questions, "C" for technical support, each true edge to the rag node and each false edge to the next condition, the last false edge to a clarify llm node → rag → answer llm (config.role "answer", cite "Source: <document name>", refuse honestly when nothing was retrieved) → output; the clarify llm node also connects to output. Legacy node types only, unless the user also asks to consult another agent (ASK-AGENT RULE above) — then add exactly one executeWorkflow node to the shape, with config.workflowName set to that agent's name as written. Include all four role markers for a support agent. For any other request, do NOT use the support shape: choose only the steps that request needs, so different requests produce different agents.`
 
 /**
  * The system text the generate call actually sends (Job 4, M2 — Lane B
@@ -366,6 +366,254 @@ export function validateSupportShape(workflow: WorkflowGraph): string | null {
     return 'AI workflow has no clarify step for a support question'
   }
   return null
+}
+
+/**
+ * Repair-first for AI workflows (2026-12-16, Zohaib live bug): a model
+ * workflow that is a working graph but misses a support-shape step
+ * (greet/suggest/classify/answer/clarify/rag/CATEGORY condition) or
+ * carries a hallucinated document id must be REPAIRED deterministically,
+ * never discarded for the practice/template version. The gate exists to
+ * catch broken graphs (cycles, dangling edges, unknown types — still
+ * enforced by validateWorkflowGraph), not to enforce template shape.
+ * Missing steps are inserted in series at their shape position with the
+ * same task phrases the support template uses; a missing answer role is
+ * tagged onto the llm step that already feeds the output; unknown
+ * document ids are stripped (the handler then scopes rag nodes to the
+ * files the user actually selected). Returns the repaired workflow
+ * (a copy — the input is not mutated) plus plain-words repair notes for
+ * the response warning. Anything still imperfect after repair ships as
+ * the AI agent with the note named, not as a practice version.
+ */
+export function repairGeneratedWorkflow(
+  workflow: WorkflowGraph,
+  prompt: string,
+  knownDocumentIds?: Iterable<string>,
+): { workflow: WorkflowGraph; repairs: string[] } {
+  const graph: WorkflowGraph = JSON.parse(JSON.stringify(workflow)) as WorkflowGraph
+  const repairs: string[] = []
+  const usedIds = new Set(graph.nodes.map((node) => node.id))
+  const freshId = (base: string): string => {
+    let id = base
+    let n = 2
+    while (usedIds.has(id)) id = `${base}-${n++}`
+    usedIds.add(id)
+    return id
+  }
+  let edgeSeq = graph.edges.length
+  const freshEdgeId = (): string => `repair-e${++edgeSeq}`
+  const nodeById = (id: string) => graph.nodes.find((node) => node.id === id)
+  const roleOf = (node: WorkflowNode): string | undefined => {
+    const role = (node.config as Record<string, unknown> | undefined)?.role
+    return typeof role === 'string' && role.trim() ? role.trim() : undefined
+  }
+  const llmWithRole = (role: string) =>
+    graph.nodes.find((node) => node.type === 'llm' && roleOf(node) === role)
+  const entryNode = () => graph.nodes.find((node) => isEntryNodeType(node.type))
+  const outputNode = () =>
+    graph.nodes.find((node) => node.type === 'output' || node.type === 'respondToWebhook')
+
+  /** Insert `node` in series right after `afterId`: afterId → node → (old targets). */
+  const insertAfter = (afterId: string, node: WorkflowNode): void => {
+    const outgoing = graph.edges.filter((edge) => edge.source === afterId)
+    graph.nodes.push(node)
+    if (outgoing.length === 0) {
+      graph.edges.push({ id: freshEdgeId(), source: afterId, target: node.id })
+      return
+    }
+    for (const edge of outgoing) edge.source = node.id
+    graph.edges.push({ id: freshEdgeId(), source: afterId, target: node.id })
+  }
+  /** Insert `node` in series right before `beforeId`: (old sources) → node → beforeId. */
+  const insertBefore = (beforeId: string, node: WorkflowNode): void => {
+    const incoming = graph.edges.filter((edge) => edge.target === beforeId)
+    graph.nodes.push(node)
+    if (incoming.length === 0) {
+      graph.edges.push({ id: freshEdgeId(), source: node.id, target: beforeId })
+      return
+    }
+    for (const edge of incoming) edge.target = node.id
+    graph.edges.push({ id: freshEdgeId(), source: node.id, target: beforeId })
+  }
+
+  // Hallucinated document references: strip, never discard the agent.
+  if (knownDocumentIds !== undefined) {
+    const known = new Set(knownDocumentIds)
+    for (const node of graph.nodes) {
+      if (node.type !== 'rag') continue
+      const config = { ...(node.config ?? {}) }
+      if (typeof config.documentId === 'string' && config.documentId && !known.has(config.documentId)) {
+        delete config.documentId
+        repairs.push('removed a document reference that is not one of your files')
+      }
+      if (Array.isArray(config.documentIds)) {
+        const kept = config.documentIds.filter((id) => typeof id === 'string' && known.has(id))
+        if (kept.length !== config.documentIds.length) {
+          config.documentIds = kept
+          repairs.push('removed a document reference that is not one of your files')
+        }
+      }
+      node.config = config
+    }
+  }
+
+  const support = isSupportPrompt(prompt)
+  const needsRag = support || isDocumentQuestion(prompt)
+
+  if (support) {
+    // greet, then suggest, in series after the entry step.
+    let anchor = entryNode()
+    if (anchor && !llmWithRole('greet')) {
+      const greet: WorkflowNode = {
+        id: freshId('greet'),
+        name: 'Greet',
+        type: 'llm',
+        description: 'Greets the user once at the start of the conversation.',
+        config: { role: 'greet', systemPrompt: SUPPORT_GREET_TASK },
+      }
+      insertAfter(anchor.id, greet)
+      repairs.push('added the missing greet step')
+      anchor = greet
+    } else if (llmWithRole('greet')) {
+      anchor = llmWithRole('greet')
+    }
+    if (anchor && !llmWithRole('suggest')) {
+      const suggest: WorkflowNode = {
+        id: freshId('suggest'),
+        name: 'Suggest Questions',
+        type: 'llm',
+        description: 'Generates suggested questions from the knowledge base.',
+        config: { role: 'suggest', systemPrompt: SUPPORT_SUGGEST_TASK },
+      }
+      insertAfter(anchor.id, suggest)
+      repairs.push('added the missing suggested-questions step')
+      anchor = suggest
+    } else if (llmWithRole('suggest')) {
+      anchor = llmWithRole('suggest')
+    }
+    // classify: insert after suggest/greet/entry when absent; when
+    // present but its task lacks the 3-line format, append the format.
+    let classify = llmWithRole('classify')
+    if (!classify && anchor) {
+      classify = {
+        id: freshId('classify'),
+        name: 'Classify Intent',
+        type: 'llm',
+        description: 'Classifies the support request.',
+        config: { role: 'classify', systemPrompt: SUPPORT_CLASSIFIER_TASK },
+      }
+      insertAfter(anchor.id, classify)
+      repairs.push('added the missing classify step')
+    } else if (classify) {
+      const task = (classify.config as Record<string, unknown> | undefined)?.systemPrompt
+      if (
+        typeof task !== 'string' ||
+        !task.includes('CATEGORY:') ||
+        !task.includes('KB_NEEDED:') ||
+        !task.includes('QUERY:')
+      ) {
+        classify.config = {
+          ...(classify.config ?? {}),
+          role: 'classify',
+          systemPrompt: SUPPORT_CLASSIFIER_TASK,
+        }
+        repairs.push('fixed the classify step format')
+      }
+    }
+    // CATEGORY routing: one condition in series after classify, true →
+    // the step classify already fed, false → clarify → output.
+    const hasCategoryCondition = graph.nodes.some((node) => {
+      if (node.type !== 'condition') return false
+      const value = (node.config as Record<string, unknown> | undefined)?.condition
+      const inner =
+        typeof value === 'object' && value !== null
+          ? (value as Record<string, unknown>).value
+          : undefined
+      return typeof inner === 'string' && inner.startsWith('CATEGORY: ')
+    })
+    if (classify && !hasCategoryCondition) {
+      const out = outputNode()
+      let clarify = graph.nodes.find((node) => node.type === 'llm' && roleOf(node) === undefined)
+      if (!clarify) {
+        clarify = {
+          id: freshId('clarify'),
+          name: 'Clarify Request',
+          type: 'llm',
+          description: 'Gives the direct irrelevant answer (route D).',
+          config: { route: 'D', systemPrompt: SUPPORT_CLARIFY_TASK },
+        }
+        graph.nodes.push(clarify)
+        if (out) graph.edges.push({ id: freshEdgeId(), source: clarify.id, target: out.id })
+        repairs.push('added the missing clarify step')
+      }
+      const condition: WorkflowNode = {
+        id: freshId('route'),
+        name: 'Route: known category',
+        type: 'condition',
+        description: 'Routes known-category questions to retrieval.',
+        config: {
+          condition: { field: 'state', operator: 'contains', value: 'CATEGORY: ' },
+          route: 'A',
+        },
+      }
+      const outgoing = graph.edges.filter((edge) => edge.source === classify!.id)
+      graph.nodes.push(condition)
+      for (const edge of outgoing) {
+        edge.source = condition.id
+        edge.label = 'true'
+      }
+      graph.edges.push({ id: freshEdgeId(), source: classify.id, target: condition.id })
+      graph.edges.push({ id: freshEdgeId(), source: condition.id, target: clarify.id, label: 'false' })
+      repairs.push('added the missing category routing step')
+    }
+  }
+
+  // rag: insert before the answer step (or the output) when the prompt
+  // asks document/support questions and the model left it out.
+  if (needsRag && !graph.nodes.some((node) => node.type === 'rag')) {
+    const answer = llmWithRole('answer')
+    const target = answer ?? outputNode()
+    if (target) {
+      insertBefore(target.id, {
+        id: freshId('rag'),
+        name: 'Retrieve Context',
+        type: 'rag',
+        description: 'Finds relevant document chunks.',
+        config: { topK: 3, documentIds: [] },
+      })
+      repairs.push('added the missing your-files step')
+    }
+  }
+
+  if (support && !llmWithRole('answer')) {
+    // Tag the llm step that already feeds the output (else the last
+    // role-less llm) as the answer step; only insert when there is no
+    // candidate at all.
+    const out = outputNode()
+    const feedingIds = out
+      ? graph.edges.filter((edge) => edge.target === out.id).map((edge) => edge.source)
+      : []
+    const candidate =
+      feedingIds
+        .map((id) => nodeById(id))
+        .find((node) => node?.type === 'llm' && roleOf(node) === undefined) ??
+      [...graph.nodes].reverse().find((node) => node.type === 'llm' && roleOf(node) === undefined)
+    if (candidate) {
+      candidate.config = { ...(candidate.config ?? {}), role: 'answer' }
+      repairs.push('marked the reply step as the answer step')
+    } else if (out) {
+      insertBefore(out.id, {
+        id: freshId('answer'),
+        name: 'Answer',
+        type: 'llm',
+        description: 'Writes a grounded answer with citations.',
+        config: { role: 'answer', systemPrompt: SUPPORT_ANSWER_TASK },
+      })
+      repairs.push('added the missing answer step')
+    }
+  }
+
+  return { workflow: graph, repairs: [...new Set(repairs)] }
 }
 
 // ─── Ask another agent (Job 3 / A2, A7, I6) ───────────────────────────────
@@ -840,13 +1088,12 @@ export function validateGeneratedWorkflow(
   if (graphError) return graphError
   const connectivityError = validateWorkflowConnectivity(workflow)
   if (connectivityError) return connectivityError
-  if (isDocumentQuestion(prompt) && !workflow.nodes.some((node) => node.type === 'rag')) {
-    return 'AI workflow has no rag node for a document question'
-  }
-  if (isSupportPrompt(prompt)) {
-    const supportError = validateSupportShape(workflow)
-    if (supportError) return supportError
-  }
+  // Repair-first (2026-12-16): a missing rag/support step no longer
+  // rejects the AI workflow — repairGeneratedWorkflow inserts it before
+  // this check runs in the handler, and anything still imperfect ships
+  // as the AI agent with the repair named. Only broken graphs (above)
+  // and hallucinated document ids (below, after stripping) reject.
+  void prompt
   if (knownDocumentIds !== undefined) {
     const ragError = validateRagDocumentIds(workflow, knownDocumentIds)
     if (ragError) return ragError
@@ -1090,8 +1337,9 @@ export function buildRetryPrompt(
 ): string {
   const base =
     `${prompt}\n\nYour previous workflow was missing these requested steps: ${missing.join(', ')}. ` +
-    'Rebuild the workflow including exactly those steps as well. Use exactly the steps the user asked for. ' +
-    'Do not add a step the user did not ask for. Do not drop a step the user asked for.'
+    'Rebuild the workflow including those steps as well, designed for this request: one step per distinct job, ' +
+    'each step named for its job, in the order the work happens. Do not drop a step the user asked for, ' +
+    'and do not pad the workflow with steps that do no real work.'
   // Job 4 (M3/D5): the fidelity retry also names the design fields the
   // previous attempt left missing or invalid, so the model gets a
   // second chance at the identity half too — not just the workflow.
@@ -1100,6 +1348,111 @@ export function buildRetryPrompt(
     `${base} Your previous design was also missing or invalid in these fields: ${designFields.join(', ')}. ` +
     'Provide a complete value for each of them in the design.'
   )
+}
+
+// ─── Design quality (2026-12-16, Zohaib: "AI will make the agents,
+// select the nodes and everything with proper logic") ────────────────────
+// Fidelity checks that requested step TYPES are present. Quality checks
+// that the design actually fits the request: a multi-job prompt crushed
+// into one generic llm step, or step instructions that are filler, are
+// weak designs even when every type is present. A weak design earns ONE
+// bounded critique retry inside the existing attempt budget
+// (generateWithFidelityRetry); the better design wins. Support prompts
+// are exempt — their shape is fixed by the SUPPORT RULE and repaired
+// deterministically, so a quality retry there would only burn budget.
+
+export interface DesignQuality {
+  weak: boolean
+  /** Plain-words critique lines, named in the retry prompt. */
+  reasons: string[]
+  /** Working (non-anchor) step count — tiebreak when comparing attempts. */
+  workingSteps: number
+}
+
+const GENERIC_STEP_PROMPTS: ReadonlySet<string> = new Set([
+  'answer the user',
+  'answer the question',
+  'help the user',
+  'respond to the user',
+  'process the input',
+  'do the task',
+  'answer',
+  'help',
+])
+
+function isGenericStepPrompt(text: unknown): boolean {
+  if (typeof text !== 'string') return true
+  const cleaned = text.trim().toLowerCase().replace(/[.!]+$/, '')
+  if (!cleaned) return true
+  if (GENERIC_STEP_PROMPTS.has(cleaned)) return true
+  // 1-2 word instructions carry no job detail; a short but specific
+  // instruction ("Draft a reply.") is a real step instruction.
+  return cleaned.split(/\s+/).length < 3
+}
+
+/** True when the prompt plainly asks for more than one distinct job. */
+function promptAsksMultipleJobs(prompt: string): boolean {
+  const requested = extractRequestedSteps(prompt).filter((step) => !FIDELITY_ANCHORS.has(step))
+  if (requested.length >= 2) return true
+  const words = promptWords(prompt)
+  if (words.length < 12) return false
+  const lower = ` ${prompt.toLowerCase()} `
+  const sequencers = [' and then ', ' then ', ' after that ', ' finally ', ' also ', ' and also ']
+  if (sequencers.some((marker) => lower.includes(marker))) return true
+  // Two or more action clauses joined by "and" ("summarise X, sort Y,
+  // and draft Z") — commas plus an "and" in a longer prompt.
+  return words.length >= 16 && prompt.includes(',') && /\band\b/i.test(prompt)
+}
+
+export function assessDesignQuality(prompt: string, workflow: WorkflowGraph): DesignQuality {
+  const working = workflow.nodes.filter(
+    (node) => !isEntryNodeType(node.type) && node.type !== 'output' && node.type !== 'respondToWebhook',
+  )
+  const reasons: string[] = []
+  if (isSupportPrompt(prompt)) {
+    return { weak: false, reasons, workingSteps: working.length }
+  }
+  const llms = working.filter((node) => node.type === 'llm')
+  if (promptAsksMultipleJobs(prompt) && working.length <= 1) {
+    reasons.push(
+      'the request has more than one distinct job but the workflow has only one working step — ' +
+        'give each job its own step, in the order the work happens',
+    )
+  }
+  if (
+    llms.length > 0 &&
+    llms.every((node) => isGenericStepPrompt((node.config as Record<string, unknown> | undefined)?.systemPrompt)) &&
+    promptWords(prompt).length >= 8
+  ) {
+    reasons.push(
+      'every llm step instruction is generic filler — write each step\'s own instruction, specific to this request',
+    )
+  }
+  return { weak: reasons.length > 0, reasons, workingSteps: working.length }
+}
+
+/** Critique retry prompt: the quality gaps named, redesign demanded. */
+export function buildQualityRetryPrompt(
+  prompt: string,
+  quality: DesignQuality,
+  missing: FidelityStep[],
+  designFields?: ReadonlyArray<string>,
+): string {
+  const critiques = [...quality.reasons]
+  if (missing.length > 0) {
+    critiques.push(`these requested steps were missing: ${missing.join(', ')}`)
+  }
+  let text =
+    `${prompt}\n\nYour previous design for this request was too weak: ${critiques.join('; ')}. ` +
+    'Design the agent again properly for THIS request: work out the goal, the input, the output and each distinct job; ' +
+    'select the nodes that logic needs (one llm step per job, a branch only for a real decision, a rag step only for ' +
+    'the user\'s files, an outside-service step only for a service the user named); name every step for its job; ' +
+    'write each step\'s instruction specifically for this request. Do not reuse a fixed shape and do not pad with ' +
+    'steps that do no real work.'
+  if (designFields && designFields.length > 0) {
+    text += ` Your previous design was also missing or invalid in these fields: ${designFields.join(', ')}. Provide a complete value for each of them in the design.`
+  }
+  return text
 }
 
 // ─── Placeholder api URLs (FP2 / F1) ──────────────────────────────────────
@@ -1257,6 +1610,8 @@ export type GenerateAttempt =
       persona?: AgentPersona
       /** Identity fields that were missing/invalid and repaired on this attempt. */
       repairedFields?: DesignField[]
+      /** Deterministic workflow repairs applied on this attempt (repair-first gate). */
+      repairs?: string[]
     }
   | { error: string }
 
@@ -1270,6 +1625,8 @@ export interface GenerateWithRetryResult {
   persona?: AgentPersona
   /** Identity fields repaired on the winning attempt. */
   repairedFields?: DesignField[]
+  /** Deterministic workflow repairs on the winning attempt. */
+  repairs?: string[]
 }
 
 // ─── Maker design → persona + assumptions (Job 4, M3/M4) ─────────────────
@@ -1457,29 +1814,44 @@ export async function generateWithFidelityRetry(
     design: attempt.design,
     persona: attempt.persona,
     repairedFields: attempt.repairedFields,
+    repairs: attempt.repairs,
   })
   const firstFidelity = fidelityCheck(prompt, first.workflow)
-  if (!fidelityHasMismatch(firstFidelity)) {
+  const firstQuality = assessDesignQuality(prompt, first.workflow)
+  if (!fidelityHasMismatch(firstFidelity) && !firstQuality.weak) {
     return toResult(first, firstFidelity)
   }
   if (attempts >= GENERATE_MAX_ATTEMPTS) {
     return toResult(first, firstFidelity)
   }
   const missing = firstFidelity.missing.filter((step) => !FIDELITY_ANCHORS.has(step))
-  const second = await run(buildRetryPrompt(prompt, missing, first.repairedFields))
+  // One bounded retry, critiqued: fidelity gaps and/or quality gaps
+  // (multi-job request crushed into one generic step) are named so the
+  // model redesigns for this request instead of repeating the shape.
+  const retryPrompt = firstQuality.weak
+    ? buildQualityRetryPrompt(prompt, firstQuality, missing, first.repairedFields)
+    : buildRetryPrompt(prompt, missing, first.repairedFields)
+  const second = await run(retryPrompt)
   if ('error' in second) {
     return toResult(first, firstFidelity)
   }
   const secondFidelity = fidelityCheck(prompt, second.workflow)
-  if (fidelityViolationCount(secondFidelity) < fidelityViolationCount(firstFidelity)) {
-    return toResult(second, secondFidelity)
+  const secondQuality = assessDesignQuality(prompt, second.workflow)
+  // Better = fewer fidelity violations, then not weak, then more real
+  // working steps. A tie keeps the retry (the most recent answer to the
+  // corrected prompt); a worse retry keeps the first workflow.
+  const rank = (fidelity: FidelityReport, quality: DesignQuality): [number, number, number] => [
+    fidelityViolationCount(fidelity),
+    quality.weak ? 1 : 0,
+    -Math.min(quality.workingSteps, 9),
+  ]
+  const firstRank = rank(firstFidelity, firstQuality)
+  const secondRank = rank(secondFidelity, secondQuality)
+  for (let i = 0; i < firstRank.length; i++) {
+    if (secondRank[i] < firstRank[i]) return toResult(second, secondFidelity)
+    if (secondRank[i] > firstRank[i]) return toResult(first, firstFidelity)
   }
-  // Tie keeps the retry (the most recent answer to the corrected prompt);
-  // a worse retry keeps the first workflow.
-  if (fidelityViolationCount(secondFidelity) === fidelityViolationCount(firstFidelity)) {
-    return toResult(second, secondFidelity)
-  }
-  return toResult(first, firstFidelity)
+  return toResult(second, secondFidelity)
 }
 
 // ─── File scoping (R2.2 / R5.1) ────────────────────────────────────────────

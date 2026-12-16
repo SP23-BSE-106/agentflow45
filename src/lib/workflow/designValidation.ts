@@ -285,9 +285,10 @@ export function validateMakerDesign(
   if (role && (nonEmptyString(raw.systemPrompt) || nonEmptyString(raw.greeting))) {
     const taskText = [name, greeting, systemPrompt, ...assumptions].join('\n')
     if (isSupportPrompt(taskText) && Object.prototype.hasOwnProperty.call(SUPPORT_WRONG_ROLES, role)) {
-      errors.push(
-        `role "${role}" does not fit a customer-support agent — that role is for ${SUPPORT_WRONG_ROLES[role]}.`,
-      )
+      // Repair-first (2026-12-16): a wrong role label never discards the
+      // whole AI design — it is repaired to 'custom' and the agent ships.
+      void SUPPORT_WRONG_ROLES[role]
+      role = 'custom'
     }
   }
 
@@ -301,15 +302,11 @@ export function validateMakerDesign(
       phraseInSystem === undefined
         ? DOCUMENT_PROMISE_PHRASES.find((phrase) => lowerGreeting.includes(phrase))
         : undefined
-    if (phraseInSystem !== undefined) {
-      errors.push(
-        `systemPrompt promises answers "${phraseInSystem}", but the workflow has no rag step to read documents from.`,
-      )
-    } else if (phraseInGreeting !== undefined) {
-      errors.push(
-        `greeting promises answers "${phraseInGreeting}", but the workflow has no rag step to read documents from.`,
-      )
-    }
+    // Repair-first (2026-12-16): a document promise with no rag step is
+    // repaired by inserting the your-files step (repairGeneratedWorkflow),
+    // never by discarding the AI design for a practice version.
+    void phraseInSystem
+    void phraseInGreeting
   }
 
   if (errors.length > 0) return { ok: false, errors }

@@ -44,7 +44,7 @@ export const SEARCHABLE_PAGES = [
   { title: "Deployments", href: "/dashboard/deployment", keywords: "api keys endpoint deploy" },
   { title: "Integrations", href: "/dashboard/integrations", keywords: "apps connect automation slack github" },
   { title: "Execution Monitor", href: "/dashboard/analytics", keywords: "analytics monitoring runs latency metrics" },
-  { title: "Ready-made agents", href: "/dashboard/templates", keywords: "templates marketplace presets" },
+  { title: "Templates", href: "/dashboard/templates", keywords: "templates marketplace presets" },
   // AF-020 (merge-3): Billing points at /dashboard/billing (usage vs
   // limits + payment). /dashboard/payment still exists for the trial
   // banner / lock modal links.
@@ -71,7 +71,7 @@ export const PAGE_TITLES: Array<{ match: string; title: string; shortTitle: stri
   { match: "/dashboard/deployment", title: "Make it live", shortTitle: "Deploy" },
   { match: "/dashboard/integrations", title: "Connect an app", shortTitle: "Apps" },
   { match: "/dashboard/analytics", title: "System Analytics", shortTitle: "Analytics" },
-  { match: "/dashboard/templates", title: "Ready-made agents", shortTitle: "Templates" },
+  { match: "/dashboard/templates", title: "Templates", shortTitle: "Templates" },
   { match: "/dashboard/billing", title: "Billing", shortTitle: "Billing" },
   { match: "/dashboard/payment", title: "Payment", shortTitle: "Payment" },
   { match: "/dashboard/credentials", title: "Credentials", shortTitle: "Credentials" },

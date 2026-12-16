@@ -389,7 +389,7 @@ test('support generate AI: model support shape ships as ai with markers, one cal
   assert.strictEqual(body.persona.role, 'researcher', JSON.stringify(body.persona))
 })
 
-test('support generate AI: marker-less workflow for a support prompt falls back to the template shape', async () => {
+test('support generate AI: marker-less workflow is repaired and ships as ai (not practice)', async () => {
   llmFake.__setText(
     asDesign(SUPPORT_DESIGN, {
       nodes: [
@@ -403,10 +403,10 @@ test('support generate AI: marker-less workflow for a support prompt falls back 
   )
   const { res, body } = await postGenerate(SUPPORT_PROMPT)
   assert.strictEqual(res.status, 200, JSON.stringify(body))
-  assert.strictEqual(body.source, 'template', JSON.stringify(body))
-  assertSupportShape(body, 'fallback support shape')
-  assert.ok(String(body.warning).includes('greet'), `fallback warning must name the missing marker: ${body.warning}`)
-  assert.strictEqual(llmFake.__calls().length, 2, 'a rejected AI workflow is retried once, then falls back')
+  assert.strictEqual(body.source, 'ai', JSON.stringify(body))
+  const roles = body.workflow.nodes.filter((n) => n.type === 'llm').map((n) => n.config.role)
+  assert.ok(roles.includes('greet'), `greet repaired in: ${roles}`)
+  assert.ok(String(body.warning).includes('greet'), `warning must name the repair: ${body.warning}`)
 })
 
 test('support generate template: provider failure returns the support shape', async () => {
@@ -456,6 +456,8 @@ async function seedRefundChunk() {
 
 function shapeWithSetClassifier(classification) {
   const workflow = buildSupportWorkflow()
+  // File scoping: the agent reads only its selected file.
+  nodeById(workflow, 'rag').config = { topK: 3, documentIds: ['doc-1'] }
   const classify = nodeById(workflow, 'classify')
   classify.type = 'set'
   classify.name = 'Classify Intent'
