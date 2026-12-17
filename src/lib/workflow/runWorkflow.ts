@@ -35,6 +35,7 @@ import { resolveRunAgentKeys } from '@/lib/workflow/runKey'
 import { getProviderPreset } from '@/lib/llmProviders'
 import { generateEmbedding } from '@/lib/rag/embeddings'
 import { searchChunks } from '@/lib/rag/vectorStore'
+import { resolveAgentFileScope, type AgentFileScope } from '@/lib/rag/agentFileScope'
 import { executeWorkflow, type ExecutionResult, type TraceStep } from '@/lib/workflow/executor'
 import { collectStepWarnings, describeStepFailure, stepFinishedEvent, stepStartedEvent } from '@/lib/workflow/executor'
 import type { StepEventHandler } from '@/lib/workflow/executeStream'
@@ -59,7 +60,9 @@ import {
   filterGroundedHits,
   NO_DOCUMENTS_MESSAGE,
   NO_RELEVANT_DOCUMENTS_MESSAGE,
+  hasUsableTopK,
   parseTopK,
+  resolveTopK,
 } from '@/lib/rag/grounding'
 import type { WorkflowGraph } from '@/lib/mongo/workflow'
 import type { Agent } from '@/lib/mongo/agent'
@@ -119,6 +122,9 @@ export type RunWorkflowInput = {
    * still refuses — test or not.
    */
   test?: boolean
+  /** Sandbox detach: this test run reads NO files (suggestions and
+   * retrieval scoped to empty). Only honoured on test runs. */
+  filesDetached?: boolean
 }
 
 /** History turns kept per execute call (D3): the last 10, the rest dropped. */
@@ -276,12 +282,32 @@ export async function loadRunnableAgent(
     : (Array.isArray(agent.workflow?.nodes) && agent.workflow.nodes.length > 0
       ? (agent.workflow as WorkflowGraph)
       : null)
-  return { agent: agent as never, graph, deployed }
+  // Live runs serve the published snapshot of prompt/model/greeting/
+  // file selection too (when the publish stored them), so draft edits
+  // to those fields do not leak into the live agent before republish.
+  const effectiveAgent = deployed
+    ? {
+        ...agent,
+        ...('deployedPrompt' in agent ? { prompt: agent.deployedPrompt } : {}),
+        ...('deployedModel' in agent ? { model: agent.deployedModel } : {}),
+        ...('deployedGreeting' in agent ? { greeting: agent.deployedGreeting } : {}),
+        ...('deployedDocumentIds' in agent ? { documentIds: agent.deployedDocumentIds } : {}),
+      }
+    : agent
+  return { agent: effectiveAgent as never, graph, deployed }
 }
 
 export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult> {
   const { db, userId, agentId } = input
-  const effectiveTopK = parseTopK(input.topK, 3)
+  // Retrieval breadth: explicit caller topK > saved workspace default
+  // > 3. Trigger/form/webhook/helper/test runs carry no topK, so the
+  // old parseTopK(input.topK, 3) pinned them to 3 and ignored the
+  // Settings choice; a rag step's own explicit topK still wins over
+  // this run value in runRagNode.
+  const workspaceSettings = hasUsableTopK(input.topK)
+    ? null
+    : await db.collection('workspace_settings').findOne({ userId }).catch(() => null)
+  const effectiveTopK = resolveTopK(input.topK, workspaceSettings?.defaults?.topK)
   const question = input.input.trim()
 
   const loaded = await loadRunnableAgent(db, userId, agentId, { test: input.test === true })
@@ -319,9 +345,13 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
   // row id, so every nested call made from this graph links its child
   // row back here. A fresh object — the caller's context is never
   // mutated. Top-level runs thread nothing, as today.
-  const effectiveAgentCall: AgentCallContext | undefined = input.agentCall
-    ? { ...input.agentCall, parentRunId: runId }
-    : undefined
+  // Connected agents: ALWAYS thread a context, even top-level
+  // (depth 0), so a child run an ask-another-agent step starts links
+  // back to THIS run as its parent — the owner trace chain B → A.
+  const effectiveAgentCall: AgentCallContext = {
+    depth: input.agentCall?.depth ?? 0,
+    parentRunId: runId,
+  }
 
   // Key resolution order (M4/M5/M16, FFU A-M1): an explicit caller key
   // for this run first, then a key saved on the agent, then the key the
@@ -338,7 +368,19 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
   // the plaintext key lives only in that call and is never stored or
   // logged. The singular `agentKey` is list[0] — the single-key
   // back-compat path for callers that take one key.
-  const agentKeys: AgentKey[] = await resolveRunAgentKeys(db, userId, agent, input.agentKey)
+  // Round 10 (live connected-agent bug): a nested/helper turn resolves the
+  // SAME candidate list as a standalone run — agent's own key first,
+  // then the owner's other saved Settings keys. Strict helper keys
+  // made the combined two-agent test die on a dead OpenRouter key
+  // while the same agent answered standalone via Google. Failover is
+  // surfaced in warnings (llm.ts), never silent, and env keys never
+  // substitute for configured user keys.
+  const agentKeys: AgentKey[] = await resolveRunAgentKeys(
+    db,
+    userId,
+    agent,
+    input.agentKey,
+  )
   const agentKey = agentKeys[0]
   const deadKeys = new Set<string>()
 
@@ -369,6 +411,14 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
   )
   const greet =
     isFirstMessage({ input: question, priorRunCount }) && !(hasGreetNode && priorRunCount > 0)
+  // Agent file scope (2026-12-16): only the files selected for THIS
+  // agent, derived from the graph actually being run (draft in the
+  // sandbox, deployed snapshot live). Threaded to the suggest node so
+  // suggested questions can never come from other agents' files.
+  const documentScope: AgentFileScope =
+    input.test === true && input.filesDetached === true
+      ? { kind: 'selected', documentIds: [] }
+      : await resolveAgentFileScope(db, userId, agent as never, graph)
 
   // ── Opening call (support workflow, interface 1) ───────────────────
   // `POST /api/execute {agentId, input: "", opening: true}` runs the
@@ -401,7 +451,7 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
           '',
           userId,
           {
-            topK: effectiveTopK, agentKey, agentKeys, deadKeys, agent: agent as unknown as Agent, greet: false, opening: true,
+            topK: effectiveTopK, agentKey, agentKeys, deadKeys, agent: agent as unknown as Agent, greet: false, opening: true, documentScope,
             agentCall: effectiveAgentCall,
             // Live per-step stream (G6a): the opening subgraph's steps
             // stream like any other run's.
@@ -558,7 +608,10 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
       } catch {
         // Not JSON: the text item above stands.
       }
-      const itemResult = await executeWorkflowItems(graph, seedItems, {
+      const itemStartedAt = Date.now()
+      let itemResult
+      try {
+        itemResult = await executeWorkflowItems(graph, seedItems, {
         userId,
         agentId,
         workflowId: agentId,
@@ -580,12 +633,13 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
         // LLM nodes (classifier + answer prompts); no other node on
         // that path consumes it.
         history: input.history,
+        documentScope,
         // Agent-to-agent (Phase 1, I2/G1): the INCOMING nesting context
         // rides in (depth + the asking run's id, for this row's own
         // parent link); this run's pre-generated id rides as
         // executionId, so executeWorkflowItems inserts the row under
         // this id and the runner threads it as the child calls' parent.
-        agentCall: input.agentCall,
+        agentCall: effectiveAgentCall,
         executionId: runId,
         // Live per-step stream (G6a): the item executor's hooks feed
         // the same step events the string executor emits directly.
@@ -601,8 +655,32 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
         // once per run — decrypted fields ride in ctx.credentials only
         // for this run and are never logged or stored. The string path
         // below resolves its own nodes' refs inside nodeRunner instead.
-        credentials: await loadCredentialsForNodes(userId, graph.nodes),
-      })
+          credentials: await loadCredentialsForNodes(userId, graph.nodes),
+        })
+      } catch (error) {
+        // The item executor records its own row; if it threw before
+        // finalising (or credential loading threw), the run still
+        // happened — record it failed instead of leaving history
+        // silent or a row stuck 'running'.
+        const message = error instanceof Error ? error.message : 'Execution failed'
+        const existingRow = await db.collection('workflow_runs')
+          .findOne({ _id: runObjectId }).catch(() => null)
+        if (!existingRow) {
+          await db.collection('workflow_runs').insertOne({
+            _id: runObjectId, ...parentLink, userId, kind: 'exec', agentId,
+            agentName: agent.name, status: 'failed',
+            input: question.slice(0, 2000), output: '', sourceCount: 0,
+            durationMs: Date.now() - itemStartedAt, provider: null, model: null,
+            deployed, error: message, steps: [], ...testFlag, createdAt: new Date(),
+          }).catch(() => undefined)
+        } else if (existingRow.status === 'running' || existingRow.status === 'new') {
+          await db.collection('workflow_runs').updateOne(
+            { _id: runObjectId },
+            { $set: { status: 'failed', error: message, finishedAt: new Date(), durationMs: Date.now() - itemStartedAt } },
+          ).catch(() => undefined)
+        }
+        throw error
+      }
       // One-click deployment (Lane A, D4): the item executor records
       // its own run row (inserted inside executeWorkflowItems, which
       // this lane does not own), so a test run labels that row here,
@@ -672,7 +750,7 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
       // — a graph with registry nodes keeps its conversation context,
       // the same way a legacy-only graph does.
       result = await executeWorkflow(graph, question, userId, {
-        topK: effectiveTopK, agentKey, agentKeys, deadKeys, agent: agent as unknown as Agent, greet, history: input.history,
+        topK: effectiveTopK, agentKey, agentKeys, deadKeys, agent: agent as unknown as Agent, greet, history: input.history, documentScope,
         agentCall: effectiveAgentCall,
         // R1: this run's pre-generated id, so the executor's critic
         // evaluations are recorded against this run's events.
@@ -718,7 +796,18 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
     // stored steps still recording the failure honestly. Otherwise the
     // run fails with the named error.
     const failedSteps = result.trace.filter((step) => !step.ok)
-    const { warnings, partialSuccess } = collectStepWarnings(result.trace, result.output)
+    const { warnings: stepWarnings, partialSuccess } = collectStepWarnings(result.trace, result.output)
+    const warnings = [
+      ...stepWarnings,
+      ...result.trace
+        .filter(
+          (step) =>
+            step.ok &&
+            (step.summary.startsWith('Warning:') ||
+              step.summary.includes('key failed')),
+        )
+        .map((step) => step.summary),
+    ]
     const allOk = failedSteps.length === 0
     const ok = allOk || partialSuccess
     const namedError = failedSteps.map(describeStepFailure).join('; ') || 'Workflow run failed'
@@ -832,29 +921,19 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
   // only the files selected for it (its rag steps' documentIds /
   // documentId). No selection = no files, never the whole library;
   // whole-library only on an explicit 'all'/'default' choice.
-  const agentDocScope = ((): string[] | undefined => {
-    const nodes = Array.isArray(agent.workflow?.nodes) ? agent.workflow.nodes : []
-    const ids = new Set<string>()
-    const agentFiles = (agent as { documentIds?: unknown }).documentIds
-    if (Array.isArray(agentFiles)) {
-      for (const id of agentFiles) if (typeof id === 'string' && id) ids.add(id)
-    }
-    for (const node of nodes) {
-      if (node?.type !== 'rag') continue
-      const config = (node.config ?? {}) as Record<string, unknown>
-      if (Array.isArray(config.documentIds)) {
-        for (const id of config.documentIds) if (typeof id === 'string' && id) ids.add(id)
-      }
-      const single = typeof config.documentId === 'string' ? config.documentId.trim() : ''
-      if (single && ['all', 'default'].includes(single.toLowerCase())) return undefined
-      if (single) ids.add(single)
-    }
-    return [...ids]
-  })()
-  const chunkCount = await db
-    .collection('rag_chunks')
-    .countDocuments(agentDocScope ? { userId, documentId: { $in: agentDocScope } } : { userId })
-  if (chunkCount === 0) {
+  const agentDocScope: string[] | undefined =
+    documentScope.kind === 'all' ? undefined : documentScope.documentIds
+  // No documents selected for this agent = answer WITHOUT files (plain
+  // LLM turn, no retrieval, no file-grounding claim) — never an ok
+  // refusal. Selected documents keep the scoped retrieval below, and
+  // unselected documents are never read.
+  const noDocsSelected = Array.isArray(agentDocScope) && agentDocScope.length === 0
+  const chunkCount = noDocsSelected
+    ? 0
+    : await db
+        .collection('rag_chunks')
+        .countDocuments(agentDocScope ? { userId, documentId: { $in: agentDocScope } } : { userId })
+  if (chunkCount === 0 && !noDocsSelected) {
     return record({
       ok: true,
       agentId,
@@ -870,7 +949,9 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
 
   const sources: Array<{ text: string; similarity: number; documentId?: string }> = []
   let context = ''
-  try {
+  if (noDocsSelected) {
+    context = ''
+  } else try {
     const queryVector = await generateEmbedding(question)
     const { hits } = await searchChunks({ userId, queryVector, topK: effectiveTopK, ...(agentDocScope ? { documentIds: agentDocScope } : {}) })
     const grounded = filterGroundedHits(hits)
@@ -910,7 +991,11 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
   const system = [
     instruction || `You are "${agent.name}", an AI agent configured in the agentflow workspace.`,
     'Write answers in a natural, human-friendly, conversational tone. Avoid robotic phrasing.',
-    `Answer using ONLY this retrieved context where it is relevant; if it does not cover the question, say so.\n\n--- CONTEXT ---\n${context}\n--- END CONTEXT ---`,
+    ...(context
+      ? [
+          `Answer using ONLY this retrieved context where it is relevant; if it does not cover the question, say so.\n\n--- CONTEXT ---\n${context}\n--- END CONTEXT ---`,
+        ]
+      : []),
   ].join('\n\n')
 
   // O4(a): the agent-level `model` pins the grounded answer too. The
@@ -968,22 +1053,50 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
     allFailures.push(...(completion.failures ?? []))
   }
 
+  const runWarnings: string[] = [...(completion.warnings ?? [])]
+  if (completion.ok && !completion.text.trim()) {
+    return record({
+      ok: false,
+      agentId,
+      agentName: agent.name,
+      output: '',
+      model: completion.model,
+      provider: completion.provider,
+      sources,
+      deployed,
+      grounded: false,
+      error: `${agent.name} returned an empty answer.`,
+      failures: allFailures,
+    })
+  }
   if (completion.ok) {
-    // Critic (R1): the grounded answer is evaluated — with the stored
-    // critic agent when one exists, else the built-in default critic.
-    // The retrieved sources ride along, so groundedness is judged
-    // against real retrieved text. Advisory: the evaluation is
-    // recorded, but a failed evaluation never fails the answer.
     try {
-      const critic = await findCriticAgent(userId)
-      await evaluateTaskOutput(userId, runId, 'answer', critic, completion.text, question, 0, {
-        agentKey,
-        agentKeys,
-        deadKeys,
-        sources: sources.map((source) => ({ ...source, documentName: null as string | null })),
-      })
+      const critic = await findCriticAgent(userId, agentId)
+      const evaluation = await evaluateTaskOutput(
+        userId,
+        runId,
+        'answer',
+        critic,
+        completion.text,
+        question,
+        0,
+        {
+          // Only the explicit caller key rides to the critic; otherwise
+          // the critic resolves its own chain.
+          ...(input.agentKey ? { agentKey: input.agentKey } : {}),
+          deadKeys,
+          sources: sources.map((source) => ({ ...source, documentName: null as string | null })),
+        },
+      )
+      if (evaluation.inconclusive) {
+        runWarnings.push('The critic could not judge this answer (no verdict); it was accepted unchecked.')
+      } else if (!evaluation.passed) {
+        runWarnings.push(
+          `The critic asked for a revision (score ${evaluation.overallScore.toFixed(2)}): ${evaluation.feedback.join('; ')}`,
+        )
+      }
     } catch {
-      // Evaluation is advisory; a failed critic call never fails the answer.
+      runWarnings.push('The critic check failed, so this answer was accepted unchecked.')
     }
   }
 
@@ -1052,8 +1165,9 @@ export async function runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowR
       documentName: source.documentName,
     })),
     deployed,
-    grounded: citationCheck.grounded,
+    grounded: context ? citationCheck.grounded : false,
     citationCheck: { cited: citationCheck.cited, invented: citationCheck.invented },
+    ...(runWarnings.length ? { warnings: runWarnings } : {}),
   })
 }
 

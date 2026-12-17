@@ -16,11 +16,9 @@
     "test:e2e": "node tests/e2e/orchestration.mjs",
     "test:phase0": "tsc -p tests/phase0/tsconfig.json && node tests/phase0/rewrite-aliases.mjs && node tests/phase0/out/tests/phase0/test.js",
     "test:phase2": "tsc -p tests/phase2/tsconfig.json && node tests/phase2/out/tests/phase2/test.js",
-    "test:phase3": "tsc -p tests/phase3/tsconfig.json && node tests/phase3/run.cjs && node tests/phase3/cases/ffu-failover.cjs && node tests/phase3/cases/retries-complete.cjs && node tests/phase3/cases/critic-parallel.cjs && node tests/phase3/cases/critic-item-executor.cjs && node tests/phase3/cases/critic-nograph-fallback.cjs && node tests/phase3/cases/lcdb-keepalive.cjs && node tests/phase3/cases/lcdb-login-retry.cjs",
-    "test:teamview": "tsc -p tests/team-view/tsconfig.json && node tests/team-view/out/tests/team-view/test.js",
-    "test:team": "tsc -p tests/team/tsconfig.json && node tests/team/rewrite-aliases.mjs && node tests/team/out/tests/team/test.js",
+    "test:phase3": "tsc -p tests/phase3/tsconfig.json && node tests/phase3/run.cjs && node tests/phase3/cases/ffu-failover.cjs && node tests/phase3/cases/round10-live-bugs.cjs && node tests/phase3/cases/retries-complete.cjs && node tests/phase3/cases/critic-parallel.cjs && node tests/phase3/cases/critic-item-executor.cjs && node tests/phase3/cases/critic-nograph-fallback.cjs && node tests/phase3/cases/lcdb-keepalive.cjs && node tests/phase3/cases/lcdb-login-retry.cjs",
     "test:automation": "tsc -p tests/automation/tsconfig.json && node tests/automation/run.cjs",
-    "test": "npm run test:workflow && npm run test:hardening && npm run test:phase0 && npm run test:phase1 && npm run test:phase2 && npm run test:phase3 && npm run test:teamview && npm run test:team"
+    "test": "npm run test:workflow && npm run test:hardening && npm run test:phase0 && npm run test:phase1 && npm run test:phase2 && npm run test:phase3"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.0",

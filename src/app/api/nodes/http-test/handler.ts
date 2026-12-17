@@ -6,6 +6,9 @@ import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { fetchPinnedUrl, SsrfError } from '@/lib/ssrf'
 import { getCredential } from '@/lib/credentials/store'
 import { buildCredentialHeaders } from '@/lib/nodes/executors/http'
+import { errorResponse, isDbError, isServerConfigError } from '@/lib/api/errors'
+import { readJsonObject } from '@/lib/api/body'
+import { isCrossOriginRequest } from '@/lib/originCheck'
 
 
 /**
@@ -62,6 +65,9 @@ function scrubSecrets(text: string, secrets: string[]): string {
 
 export async function POST(request: NextRequest) {
   try {
+    if (isCrossOriginRequest(request)) {
+      return NextResponse.json({ error: 'Cross-origin requests are not allowed here.' }, { status: 403 })
+    }
     const ip = getClientIp(request)
     const rl = await rateLimit(`nodes:http-test:${ip}`, { windowMs: 60_000, max: 10 })
     if (!rl.ok) {
@@ -78,13 +84,25 @@ export async function POST(request: NextRequest) {
     let userId: string
     try {
       userId = String((await verifyJwtSession(token)).sub)
-    } catch {
+    } catch (error) {
+      // Database/config failure is a 503, not "log in again".
+      if (isDbError(error) || isServerConfigError(error)) return errorResponse(error)
       return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
 
-    const body = await request.json().catch(() => null)
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return NextResponse.json({ error: 'An address to test is required.' }, { status: 400 })
+    // Strict body (400 malformed / 413 oversized): the url caps at 2048
+    // chars and the payload at 8192, so 32 KiB covers the whole object.
+    const parsedBody = await readJsonObject(request, 32 * 1024)
+    if (!parsedBody.ok) return parsedBody.response
+    const body = parsedBody.body
+    // Wrong types are refused, never silently dropped: a numeric
+    // credentialId used to run the test WITHOUT the saved login the
+    // user picked, and a numeric body used to send nothing — both
+    // reported as if the test the user asked for had run.
+    for (const field of ['method', 'url', 'body', 'credentialId', 'credentialType'] as const) {
+      if (body[field] !== undefined && typeof body[field] !== 'string') {
+        return NextResponse.json({ error: `${field} must be text.` }, { status: 400 })
+      }
     }
 
     const method = typeof body.method === 'string' ? body.method.trim().toUpperCase() : 'GET'
@@ -108,8 +126,8 @@ export async function POST(request: NextRequest) {
     if (requestBody.length > MAX_BODY_CHARS) {
       return NextResponse.json({ error: 'The information to send is too long. Keep it under 8000 characters.' }, { status: 400 })
     }
-    if (requestBody && method === 'GET') {
-      return NextResponse.json({ error: 'GET only fetches — it sends nothing. Use POST to send information.' }, { status: 400 })
+    if (requestBody && (method === 'GET' || method === 'HEAD')) {
+      return NextResponse.json({ error: `${method} only fetches — it sends nothing. Use POST to send information.` }, { status: 400 })
     }
 
     // Auth comes only from a saved credential, picked by id. The id is
@@ -172,21 +190,27 @@ export async function POST(request: NextRequest) {
     }
 
     const ok = response.status >= 200 && response.status < 300
-    let answer = response.text.slice(0, MAX_ANSWER_CHARS)
+    let fullAnswer = response.text
     try {
       const parsedAnswer: unknown = JSON.parse(response.text)
-      answer = JSON.stringify(parsedAnswer, null, 2).slice(0, MAX_ANSWER_CHARS)
+      fullAnswer = JSON.stringify(parsedAnswer, null, 2)
     } catch {
       // Not JSON — keep the plain text.
     }
-    answer = scrubSecrets(answer, secrets)
+    // Scrub BEFORE slicing: slicing first could leave the first half of
+    // a secret that straddles the 4000-char boundary in the answer.
+    // `truncated` compares against the string actually shown (the
+    // pretty-printed JSON can be longer than the raw body, so the old
+    // raw-length check could claim "not truncated" over a cut answer).
+    const scrubbed = scrubSecrets(fullAnswer, secrets)
+    const answer = scrubbed.slice(0, MAX_ANSWER_CHARS)
 
     return NextResponse.json({
       ok,
       status: response.status,
       statusText: statusInPlainWords(response.status),
       answer,
-      truncated: response.text.length > MAX_ANSWER_CHARS,
+      truncated: scrubbed.length > MAX_ANSWER_CHARS,
     })
   } catch {
     console.error('[http-test] failed')

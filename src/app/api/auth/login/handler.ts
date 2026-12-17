@@ -1,28 +1,38 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { readJsonObject } from '@/lib/api/body'
 import bcrypt from 'bcryptjs'
 import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
-import { rateLimit } from '@/lib/rateLimit'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
+import { asString } from '@/lib/auth/validation'
 import { signJwt, setSessionToken, SESSION_MAX_AGE } from '@/lib/auth/jwt'
 
 export async function POST(request: NextRequest) {
-  const body = (await request.json().catch(() => ({}))) as {
+  const parsedBody = await readJsonObject(request, 16384)
+  if (!parsedBody.ok) return parsedBody.response
+  const body = parsedBody.body as {
     email?: string
     password?: string
   }
 
-  const email = (body.email || '').trim().toLowerCase()
-  const password = body.password || ''
+  const email = asString(body.email).trim().toLowerCase()
+  const password = asString(body.password)
 
   if (!email || !password) {
     return NextResponse.json({ error: 'Missing email or password' }, { status: 400 })
   }
+  if (email.length > 254 || password.length > 1024) {
+    return NextResponse.json({ error: 'Invalid credentials' }, { status: 400 })
+  }
 
+  // Per-email AND per-address: the email bucket caps guessing one
+  // account; the address bucket caps credential stuffing across many.
   const rl = await rateLimit(`auth:login:${email}`, { windowMs: 60_000, max: 5 })
-  if (!rl.ok) {
+  const ipRl = await rateLimit(`auth:login:ip:${getClientIp(request)}`, { windowMs: 60_000, max: 60 })
+  if (!rl.ok || !ipRl.ok) {
     return NextResponse.json(
-      { error: 'Too many requests', retryAfterMs: rl.retryAfterMs },
+      { error: 'Too many requests', retryAfterMs: rl.ok ? ipRl.retryAfterMs : rl.retryAfterMs },
       { status: 429 },
     )
   }

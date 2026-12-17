@@ -3,7 +3,7 @@ import * as React from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { LayoutDashboard, GitBranch, Terminal, CloudLightning, BarChart3, Sliders, ChevronLeft, ChevronRight, BookOpen, Boxes, LogOut, LogIn, CreditCard, ListChecks, Plus, User, Users, Database, Zap, Key, Plug } from "lucide-react";
+import { LayoutDashboard, GitBranch, Terminal, CloudLightning, BarChart3, Sliders, ChevronLeft, ChevronRight, BookOpen, Boxes, LogOut, LogIn, CreditCard, ListChecks, Plus, User, Database, Key, Plug } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { getUserDisplayName, getUserInitials } from "@/lib/userDisplay";
@@ -28,16 +28,14 @@ interface SidebarProps {
 
 /**
  * The nav, as data (Apple-fix C1, 2026-11-28): exported so the phase-3
- * shell test can pin down that every page — Teams included — has a way
- * in. Teams used to have no entry anywhere and could only be reached by
- * typing the URL (the same bug class the RAG console comment below
- * records as fixed).
+ * shell test can pin down that every page has a way in (the RAG
+ * console comment below records that bug class as fixed).
  */
 export const NAV_ITEMS = [
   { name: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
   { name: "My Agents", href: "/dashboard/agents", icon: ListChecks },
   { name: "Create Agent", href: "/dashboard/agents/create", icon: Plus },
-  { name: "Workflow Builder", href: "/workflow-builder", icon: GitBranch },
+  { name: "Agent Builder", href: "/workflow-builder", icon: GitBranch },
   { name: "Testing Sandbox", href: "/testing-sandbox", icon: Terminal },
   // The RAG console is a full page but had no entry point anywhere — it could
   // only be reached by typing the URL.
@@ -49,8 +47,6 @@ export const NAV_ITEMS = [
   { name: "Credentials", href: "/dashboard/credentials", icon: Key },
   { name: "Analytics", href: "/dashboard/analytics", icon: BarChart3 },
   { name: "Templates", href: "/dashboard/templates", icon: Boxes },
-  { name: "Run helpers together", href: "/dashboard/orchestrate", icon: Zap },
-  { name: "Teams", href: "/teams", icon: Users },
   { name: "Documentation", href: "/docs", icon: BookOpen },
   { name: "Profile", href: "/dashboard/profile", icon: User },
   { name: "Settings", href: "/dashboard/settings", icon: Sliders },
@@ -81,12 +77,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ className, onCloseDrawer }) =>
     fetchUser()
   }, [])
 
+  const [signOutError, setSignOutError] = React.useState("");
   const handleSignOut = async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST' })
+      const res = await fetch('/api/auth/logout', { method: 'POST' })
+      if (!res.ok) throw new Error("logout failed");
       router.push('/login')
     } catch {
-      router.push('/login')
+      // Never pretend signed out while the session may still be live.
+      setSignOutError("Sign out did not work — you are still signed in. Please try again.");
     }
   }
   const navItems = NAV_ITEMS;
@@ -215,6 +214,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ className, onCloseDrawer }) =>
           )}
           {!isCollapsed && <ThemeToggle />}
         </div>
+        {signOutError && !isCollapsed && (
+          <p className="mt-2 text-[11px] text-danger" role="alert">{signOutError}</p>
+        )}
         {isCollapsed && (
           <div className="mt-2 flex justify-center">
             <ThemeToggle />

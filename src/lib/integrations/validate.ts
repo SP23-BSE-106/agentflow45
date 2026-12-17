@@ -27,6 +27,25 @@ export function validateOperationInput(
   operation: IntegrationOperation,
   input: unknown,
 ): OperationValidation {
+  // Unknown parameters fail loudly instead of being silently stripped:
+  // a typo'd field name would otherwise run the operation without the
+  // value the user meant to send. Loose objects opt out explicitly.
+  if (
+    operation.inputSchema instanceof z.ZodObject &&
+    !(operation.inputSchema as unknown as { def?: { catchall?: unknown } }).def?.catchall &&
+    input &&
+    typeof input === 'object' &&
+    !Array.isArray(input)
+  ) {
+    const known = new Set(Object.keys(operation.inputSchema.shape))
+    const unknown = Object.keys(input as Record<string, unknown>).filter((key) => !known.has(key))
+    if (unknown.length > 0) {
+      return {
+        ok: false,
+        issues: unknown.map((key) => `${key}: unknown parameter for ${operation.name}`),
+      }
+    }
+  }
   const result = operation.inputSchema.safeParse(input ?? {})
   if (result.success) return { ok: true, data: result.data as Record<string, unknown> }
   return { ok: false, issues: issueMessages(result.error) }

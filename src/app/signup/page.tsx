@@ -14,6 +14,22 @@ export default function SignupPage() {
   const [isLoading, setIsLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [isSubmitted, setIsSubmitted] = React.useState(false);
+  const [resendState, setResendState] = React.useState<"" | "sending" | "sent">("");
+
+  const handleResend = async () => {
+    if (resendState === "sending") return;
+    setResendState("sending");
+    try {
+      await fetch("/api/auth/resend-verification", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: email.trim() }),
+      });
+    } catch {
+      // Generic copy below either way — see the login page note.
+    }
+    setResendState("sent");
+  };
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,6 +133,23 @@ export default function SignupPage() {
                 <strong className="font-mono font-semibold text-[var(--text)] break-all">{email}</strong>.
                 Open it to confirm your account, then log in to get started.
               </p>
+              <p className="text-xs text-[var(--muted)]">
+                No email yet? Check spam, or{" "}
+                <button
+                  type="button"
+                  onClick={handleResend}
+                  disabled={resendState === "sending"}
+                  className="font-semibold text-[var(--text)] underline underline-offset-2 disabled:opacity-50"
+                >
+                  {resendState === "sending" ? "Sending…" : "resend the verification email"}
+                </button>
+                .
+              </p>
+              {resendState === "sent" && (
+                <p className="text-xs text-[var(--muted)]" role="status">
+                  If a pending signup exists for that email, a new verification link is on its way.
+                </p>
+              )}
             </div>
           )}
 

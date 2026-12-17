@@ -701,7 +701,7 @@ function getProperty(receiver: unknown, key: unknown): unknown {
   throw new ExpressionError(`Property "${keyText}" is not available here.`)
 }
 
-function callMethod(receiver: unknown, method: string, args: unknown[]): unknown {
+function callMethod(receiver: unknown, method: string, args: unknown[], isMathRoot = false): unknown {
   assertSafeKey(method)
   try {
     if (typeof receiver === 'string') {
@@ -742,8 +742,10 @@ function callMethod(receiver: unknown, method: string, args: unknown[]): unknown
       if (typeof fn !== 'function') throw new ExpressionError(`Date method "${method}" is not available.`)
       return (fn as (...a: unknown[]) => unknown).apply(receiver, args)
     }
-    if (isRecord(receiver) && method in mathValue()) {
+    if (isMathRoot && isRecord(receiver)) {
       // The Math object is the only record whose members are callable.
+      // A data record that happens to have a field named e.g. "abs"
+      // must not silently become Math.abs — data is never callable.
       if (!MATH_METHODS.has(method)) {
         throw new ExpressionError(`Math method "${method}" is not allowed.`)
       }
@@ -758,6 +760,15 @@ function callMethod(receiver: unknown, method: string, args: unknown[]): unknown
     )
   }
   throw new ExpressionError(`Method "${method}" cannot be called on this value.`)
+}
+
+function capResultString(value: unknown): unknown {
+  if (typeof value === 'string' && value.length > MAX_RESULT_CHARS) {
+    throw new ExpressionError(
+      `Expression result is too large (over ${MAX_RESULT_CHARS} characters).`,
+    )
+  }
+  return value
 }
 
 function callBareHelper(name: string, args: unknown[]): unknown {
@@ -849,7 +860,8 @@ function evaluate(node: AstNode, scope: ExpressionScope): unknown {
           throw new ExpressionError('Method names must be plain names, not computed values.')
         }
         const args = node.args.map((arg) => evaluate(arg, scope))
-        return callMethod(receiver, key, args)
+        const isMathRoot = member.object.type === 'root' && member.object.name === 'Math'
+        return capResultString(callMethod(receiver, key, args, isMathRoot))
       }
       throw new ExpressionError('Only method calls and the helpers String, Number, Boolean, parseInt, parseFloat, and $jmespath may be called.')
     }
@@ -880,7 +892,7 @@ function evaluate(node: AstNode, scope: ExpressionScope): unknown {
       switch (node.op) {
         case '+':
           if (typeof left === 'string' || typeof right === 'string') {
-            return stringifyValue(left) + stringifyValue(right)
+            return capResultString(stringifyValue(left) + stringifyValue(right)) as string
           }
           if (typeof left === 'number' && typeof right === 'number') return left + right
           if (left instanceof Date || right instanceof Date) {
@@ -957,7 +969,15 @@ function looseEqual(left: unknown, right: unknown): boolean {
   return false
 }
 
+const MAX_EXPRESSION_CHARS = 5000
+const MAX_RESULT_CHARS = 100000
+
 function parseExpression(source: string): AstNode {
+  if (source.length > MAX_EXPRESSION_CHARS) {
+    throw new ExpressionError(
+      `Expression is too long (${source.length} characters; the limit is ${MAX_EXPRESSION_CHARS}).`,
+    )
+  }
   const trimmed = source.trim()
   if (!trimmed) throw new ExpressionError('Expression is empty.')
   if (trimmed.startsWith('{{') && trimmed.endsWith('}}')) {
@@ -977,6 +997,31 @@ export function evaluateExpression(
     return { ok: true, value }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'Expression failed.' }
+  }
+}
+
+/** Parse-only check: null when the expression parses, else the plain error.
+ *  The builder uses this to refuse a broken expression at save time
+ *  instead of letting it fail only when the flow runs. */
+export function validateExpressionSyntax(expression: string): string | null {
+  try {
+    parseExpression(expression)
+    return null
+  } catch (error) {
+    return error instanceof Error ? error.message : 'Expression failed.'
+  }
+}
+
+/** Parse-only check for every {{ }} span in a template string. */
+export function validateTemplateSyntax(template: string): string | null {
+  try {
+    for (const span of findTemplateSpans(template)) {
+      const error = validateExpressionSyntax(span.inner)
+      if (error) return error
+    }
+    return null
+  } catch (error) {
+    return error instanceof Error ? error.message : 'Expression failed.'
   }
 }
 

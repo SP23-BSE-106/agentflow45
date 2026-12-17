@@ -15,7 +15,6 @@
  *   the step output (the stored ask step is ok and carries it); the
  *   callee's own child run still fails honestly. A missing callee
  *   still fails the run — the fallback is narrowly scoped to no-key.
- * - Chat path (teamLoop.ts): a turn whose agent has no key ends the
  *   chat honestly — status failed with a note naming the speaker and
  *   the missing key, the no-key message IN the transcript, and that
  *   entry persisted through the bus. A generic (non-no-key) turn
@@ -35,7 +34,7 @@
  *   require('./cases/agent-fallback.cjs')
  * No tsconfig.json change is needed: the case file requires only
  * modules already in tests/phase3/tsconfig.json's include list
- * (agentCall.ts rides in as an import of orchestrator / teamLoop).
+ * (agentCall.ts rides in as an import of orchestrator).
  */
 'use strict'
 
@@ -52,7 +51,6 @@ const {
   noKeyFallbackForFailedStep,
 } = require('@/lib/workflow/agentCall')
 const { orchestrate } = require('@/lib/orchestration/orchestrator')
-const { runTeamConversation } = require('@/lib/orchestration/teamLoop')
 const { runWorkflow } = require('@/lib/workflow/runWorkflow')
 const { executeWorkflow } = require('@/lib/workflow/executor')
 const { runWorkflowNode } = require('@/lib/workflow/nodeRunner')
@@ -343,112 +341,3 @@ test('fallback: executeWorkflowItems — keyless B, caller run succeeds with the
 
 // ── Chat path (team loop) ──────────────────────────────────────────────
 
-test('fallback: team loop — a keyless speaker ends the chat honestly with the no-key message in the transcript', async () => {
-  const leadId = await seedAgent('Rae Researcher', agentGraph())
-  llmFake.__setOk(false)
-  const persisted = []
-  const result = await runTeamConversation(
-    {
-      userId: USER,
-      workflowId: 'wf-fallback-team-1',
-      workflowRunId: 'run-fallback-team-1',
-      task: 'Write the summary.',
-      team: [{ id: String(leadId), name: 'Rae Researcher', role: 'researcher', maxTokenBudget: 512 }],
-    },
-    {
-      persist: async (args) => {
-        persisted.push(args)
-        return { id: `msg-${persisted.length}` }
-      },
-      readContextText: async () => '',
-      recordContribution: async () => undefined,
-    },
-  )
-  assert.strictEqual(result.status, 'failed', `chat must end failed, not hang or crash: ${result.status}`)
-  assert.ok(result.note.includes('Rae Researcher'), `note must name the speaker: ${result.note}`)
-  assert.ok(/no provider key is set/i.test(result.note), `note must state the key is missing: ${result.note}`)
-  assert.strictEqual(result.transcript.length, 1, `transcript must hold the no-key entry: ${JSON.stringify(result.transcript)}`)
-  assert.strictEqual(result.transcript[0].kind, 'final')
-  assert.ok(result.transcript[0].text.includes('Rae Researcher'), `transcript entry must name the speaker: ${result.transcript[0].text}`)
-  assert.ok(/no provider key is set/i.test(result.transcript[0].text), `transcript entry must state the key is missing: ${result.transcript[0].text}`)
-  assert.strictEqual(result.exchanges, 1, 'the failed turn still counts as one exchange')
-  assert.strictEqual(persisted.length, 1, 'the no-key transcript entry must be persisted through the bus')
-  assert.strictEqual(persisted[0].type, 'result')
-  assert.ok(persisted[0].text.includes('Rae Researcher'), `persisted message must name the speaker: ${persisted[0].text}`)
-})
-
-test('fallback: team loop — a generic turn failure keeps the old behaviour exactly', async () => {
-  const leadId = await seedAgent('Rae Researcher', agentGraph())
-  const persisted = []
-  const result = await runTeamConversation(
-    {
-      userId: USER,
-      workflowId: 'wf-fallback-team-2',
-      workflowRunId: 'run-fallback-team-2',
-      task: 'Write the summary.',
-      team: [{ id: String(leadId), name: 'Rae Researcher', role: 'researcher', maxTokenBudget: 512 }],
-    },
-    {
-      complete: async () => ({
-        ok: false,
-        text: '',
-        model: null,
-        provider: null,
-        failures: [{ provider: 'test-provider', message: 'HTTP 500 from provider.' }],
-      }),
-      persist: async (args) => {
-        persisted.push(args)
-        return { id: `msg-${persisted.length}` }
-      },
-      readContextText: async () => '',
-      recordContribution: async () => undefined,
-    },
-  )
-  assert.strictEqual(result.status, 'failed')
-  assert.ok(
-    result.note.includes('no inference provider answered this turn'),
-    `generic note must be unchanged: ${result.note}`,
-  )
-  assert.ok(!result.note.includes('Rae Researcher'), `generic note must not name anyone: ${result.note}`)
-  assert.strictEqual(result.transcript.length, 0, 'a generic failure adds no transcript entry')
-  assert.strictEqual(persisted.length, 0, 'a generic failure persists nothing')
-})
-
-test('fallback: team loop — a mixed failure list keeps the old behaviour exactly', async () => {
-  const leadId = await seedAgent('Rae Researcher', agentGraph())
-  const persisted = []
-  const result = await runTeamConversation(
-    {
-      userId: USER,
-      workflowId: 'wf-fallback-team-3',
-      workflowRunId: 'run-fallback-team-3',
-      task: 'Write the summary.',
-      team: [{ id: String(leadId), name: 'Rae Researcher', role: 'researcher', maxTokenBudget: 512 }],
-    },
-    {
-      complete: async () => ({
-        ok: false,
-        text: '',
-        model: null,
-        provider: null,
-        failures: [
-          { provider: 'a', message: 'API key is not configured.' },
-          { provider: 'b', message: 'HTTP 500 from provider.' },
-        ],
-      }),
-      persist: async (args) => {
-        persisted.push(args)
-        return { id: `msg-${persisted.length}` }
-      },
-      readContextText: async () => '',
-      recordContribution: async () => undefined,
-    },
-  )
-  assert.strictEqual(result.status, 'failed')
-  assert.ok(
-    result.note.includes('no inference provider answered this turn'),
-    `mixed-failure note must stay generic: ${result.note}`,
-  )
-  assert.strictEqual(result.transcript.length, 0, 'a mixed failure adds no transcript entry')
-  assert.strictEqual(persisted.length, 0, 'a mixed failure persists nothing')
-})

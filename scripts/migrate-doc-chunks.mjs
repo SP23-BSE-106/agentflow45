@@ -160,10 +160,14 @@ export const STOPWORDS = new Set([
 
 /** Distinct lowercase tokens, length >= 2, stopwords removed. */
 export function tokenize(text) {
+  // Unicode letters/numbers, mirroring src/lib/rag/chunkCrypto.ts
+  // exactly: the ASCII-only split dropped Urdu/Arabic words entirely
+  // (migrated chunks got empty tokenHashes, so the keyword leg could
+  // never match them) and shredded accented words.
   return [...new Set(
     String(text || '')
       .toLowerCase()
-      .split(/[^a-z0-9]+/)
+      .split(/[^\p{L}\p{N}]+/u)
       .filter((token) => token.length >= 2 && !STOPWORDS.has(token)),
   )]
 }

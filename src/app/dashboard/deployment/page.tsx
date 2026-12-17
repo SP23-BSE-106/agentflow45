@@ -51,7 +51,7 @@ export default function DeploymentCenterPage() {
   const { copied, copy, error: copyError } = useCopyToClipboard();
 
   const [selectedAgentId, setSelectedAgentId] = React.useState<string>("");
-  const [formInfo, setFormInfo] = React.useState<FormInfo | undefined>(undefined);
+  const [formInfo, setFormInfo] = React.useState<FormInfo | null | "error" | undefined>(undefined);
 
   const [testInput, setTestInput] = React.useState("Hello Agent");
   const [testSending, setTestSending] = React.useState(false);
@@ -122,12 +122,14 @@ export default function DeploymentCenterPage() {
             .catch(() => {
               if (!cancelled) setFormInfo(null);
             });
+        } else if (res.status === 404) {
+          setFormInfo(null); // genuinely no form
         } else {
-          setFormInfo(null);
+          setFormInfo("error"); // unknown — never claim "no form yet"
         }
       })
       .catch(() => {
-        if (!cancelled) setFormInfo(null);
+        if (!cancelled) setFormInfo("error");
       });
     return () => {
       cancelled = true;
@@ -318,6 +320,8 @@ export default function DeploymentCenterPage() {
                 setPublishedKeyPrefix(null);
                 setJustPublishedId(null);
                 setPublishError(null);
+                setTestAnswer(null);
+                setTestError(null);
                 setPublishNote(null);
               }}
               className="mt-3 w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-foreground"
@@ -354,7 +358,7 @@ export default function DeploymentCenterPage() {
                     , so this step is done. If you change the
                     agent later, publish it again here — or open it in the{" "}
                     <Link href="/workflow-builder" className="text-accent underline underline-offset-2">
-                      Workflow Builder
+                      Agent Builder
                     </Link>{" "}
                     and press Deploy — so the live copy matches.
                   </>
@@ -366,7 +370,7 @@ export default function DeploymentCenterPage() {
                   </>
                 )
               ) : (
-                "Open your agent in the Workflow Builder and press Deploy. Until you do, nothing outside can reach it."
+                "Open your agent in the Agent Builder and press Deploy. Until you do, nothing outside can reach it."
               )}
               {selectedAgent && (
                 <div className="mt-3">
@@ -415,7 +419,7 @@ export default function DeploymentCenterPage() {
                       {copied === "publish_address" ? <Check className="icon-xs mr-1.5" /> : <Copy className="icon-xs mr-1.5" />}
                       Copy public address
                     </Button>
-                    {formInfo && (
+                    {formInfo && formInfo !== "error" && (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -506,7 +510,7 @@ export default function DeploymentCenterPage() {
               Way 1 — plug the agent into another app
             </h4>
             <p className="mt-1 text-[11px] text-muted">
-              For example: your shop&apos;s WhatsApp Business account, an automation tool, or any
+              For example: your shop&apos;s WhatsApp Business account, another app, or any
               other app that can send a message to a web address.
             </p>
             <ol
@@ -522,7 +526,7 @@ export default function DeploymentCenterPage() {
                 <span className="font-semibold text-foreground">
                   In the other app, paste the address and the app password.
                 </span>{" "}
-                In an automation tool, that usually means a “Webhooks” step: paste the address
+                In another app, that usually means a “Webhooks” step: paste the address
                 into the URL box and the app password into the password box. In WhatsApp Business, paste both into the
                 settings of the tool that connects WhatsApp to AgentFlow. In any other app, look
                 for the place where it asks for a web address (URL) and a password or secret key.
@@ -558,7 +562,7 @@ export default function DeploymentCenterPage() {
                 <span className="font-semibold text-foreground">Build the form by clicking.</span>{" "}
                 In the{" "}
                 <Link href="/workflow-builder" className="text-accent underline underline-offset-2">
-                  Workflow Builder
+                  Agent Builder
                 </Link>
                 , add a Form Trigger step and add the fields you want (for example “Name” and
                 “Your question”). No typing code — you click to add each field.
@@ -581,17 +585,23 @@ export default function DeploymentCenterPage() {
             </ol>
 
             <div className="mt-4 rounded border border-[var(--border)] bg-[var(--surface-2)] p-4">
-              {formInfo === undefined ? (
+              {!selectedAgentId ? (
+                <p className="text-xs leading-relaxed text-muted">Pick an agent above first — its form link, if it has one, appears here.</p>
+              ) : formInfo === undefined ? (
                 <p className="flex items-center gap-2 text-xs text-muted">
                   <Loader2 className="icon-sm animate-spin" />
                   Checking whether this agent has a form…
+                </p>
+              ) : formInfo === "error" ? (
+                <p className="text-xs leading-relaxed text-muted" role="alert">
+                  Whether this agent has a form could not be checked. Refresh the page to try again.
                 </p>
               ) : formInfo === null ? (
                 <p className="text-xs leading-relaxed text-muted">
                   <span className="font-semibold text-foreground">
                     {selectedAgent?.name ?? "This agent"} has no form yet.
                   </span>{" "}
-                  Add a Form Trigger step in the Workflow Builder, press Deploy, and the form link
+                  Add a Form Trigger step in the Agent Builder, press Deploy, and the form link
                   will appear here.
                 </p>
               ) : (
@@ -610,15 +620,17 @@ export default function DeploymentCenterPage() {
                       {copied === "form_link" ? <Check className="icon-xs mr-1.5" /> : <Copy className="icon-xs mr-1.5" />}
                       Copy form link
                     </Button>
-                    <Link href={formUrl || "#"} target="_blank" rel="noreferrer">
-                      <Button size="sm" variant="secondary" disabled={!formUrl}>
-                        Open the form
-                        <ExternalLink className="icon-xs ml-1.5" />
-                      </Button>
-                    </Link>
-                    <Link href="/dashboard/agents">
+                    {formUrl && (
+                      <Link href={formUrl} target="_blank" rel="noreferrer">
+                        <Button size="sm" variant="secondary">
+                          Open the form
+                          <ExternalLink className="icon-xs ml-1.5" />
+                        </Button>
+                      </Link>
+                    )}
+                    <Link href={`/workflow-builder?agentId=${encodeURIComponent(selectedAgentId)}`}>
                       <Button size="sm" variant="ghost">
-                        See runs and submissions
+                        See form submissions in the builder
                       </Button>
                     </Link>
                   </div>
@@ -696,8 +708,8 @@ export default function DeploymentCenterPage() {
                     Run a helper from another app
                   </h3>
                   <p className="text-[10px] text-muted">
-                    Send a message and say which helper should answer; you get back the helper&apos;s answer and the pages it
-                    found in your files.
+                    Send a message and say which helper should answer; you get back the helper&apos;s clean answer only —
+                    the file pieces behind it stay in your own test views.
                   </p>
                 </div>
               </div>
@@ -794,7 +806,7 @@ export default function DeploymentCenterPage() {
               ) : !isLive ? (
                 <p className="mt-3 text-xs text-muted">
                   {selectedAgent.name} is not live yet, so there is nothing deployed to test. Deploy
-                  it from the Workflow Builder first, then send the test again.
+                  it from the Agent Builder first, then send the test again.
                 </p>
               ) : (
                 <>
@@ -859,7 +871,7 @@ export default function DeploymentCenterPage() {
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="shrink-0 text-muted">Form link</span>
                 <span className="font-mono text-[10px] text-accent truncate max-w-[160px]" title={formUrl}>
-                  {formInfo === undefined ? "Checking…" : formInfo === null ? "No form yet" : formUrl || "Loading…"}
+                  {!selectedAgentId ? "Pick an agent first" : formInfo === undefined ? "Checking…" : formInfo === "error" ? "Could not check" : formInfo === null ? "No form yet" : formUrl || "Loading…"}
                 </span>
               </div>
             </Card>

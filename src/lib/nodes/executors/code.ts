@@ -32,6 +32,8 @@ import { itemFromJson, type WorkflowItem } from '@/lib/nodes/items'
 import type { NodeExecutor } from './context'
 
 function toItems(value: unknown, fallback: WorkflowItem[]): WorkflowItem[] {
+  // Non-array output is rejected inside the context before this runs;
+  // the fallback only covers the mutate-in-place (undefined) path.
   if (!Array.isArray(value)) return fallback
   return value.map((entry, index) => {
     if (entry && typeof entry === 'object' && 'json' in (entry as Record<string, unknown>)) {
@@ -94,7 +96,16 @@ export const executeCodeNode: NodeExecutor = async ({ config, items }) => {
     // Run the snippet in strict mode and serialise the outcome inside the
     // context, so the host only ever receives a plain string.
     vm.runInContext(
-      `var __result = (function () { 'use strict';\n${code}\n})(); var __out = JSON.stringify(__result === undefined ? items : __result);`,
+      `var __result = (function () { 'use strict';\n${code}\n})();` +
+        // A returned Promise (async snippet) or any non-array value is a
+        // failed node, never a silent pass-through of the input items:
+        // the old code stringified a Promise to {} and fell back to the
+        // original items, reporting success for work that never ran.
+        `if (__result !== undefined && !Array.isArray(__result)) {` +
+        ` throw new Error(__result && typeof __result.then === 'function'` +
+        ` ? 'async code is not supported — return the items array directly, without a Promise'` +
+        ` : 'code must return an array of items (or nothing, to keep the mutated items)'); }` +
+        `var __out = JSON.stringify(__result === undefined ? items : __result);`,
       context,
       { timeout: VM_TIMEOUT_MS },
     )

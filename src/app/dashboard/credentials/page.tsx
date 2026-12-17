@@ -7,8 +7,16 @@ import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { CREDENTIAL_TYPES } from "@/lib/credentials/types";
+import { providerDisplayName } from "@/lib/credentials/providerMap";
 
-type CredentialRow = { id: string; type: string; name: string };
+type CredentialRow = {
+  id: string;
+  type: string;
+  name: string;
+  providerId?: string;
+  detached?: boolean;
+  testedAt?: string;
+};
 
 const TYPE_ORDER = ["httpBasicAuth", "httpHeaderAuth", "oAuth2Api"] as const;
 
@@ -22,7 +30,7 @@ const FIELD_HINTS: Record<string, string> = {
   clientSecret: "The secret that goes with that ID. Stored scrambled — it is never shown again.",
   accessToken: "The token that lets AgentFlow act for you, if the other app gave you one.",
   tokenUrl: "The address where new tokens are fetched, if the other app gave you one.",
-  baseUrl: "The other app's main address, for example https://api.example.com.",
+  baseUrl: "The other app's main address, for example https://api.example.com. Public https only — private or local-network addresses are blocked.",
 };
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
@@ -31,7 +39,7 @@ const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
  * Credentials — saved logins for other apps, managed by clicking.
  *
  * A credential is a saved login for one outside app (a username + password,
- * or a secret key). The HTTP Request step in the Workflow Builder picks one
+ * or a secret key). The HTTP Request step in the Agent Builder picks one
  * by name, so the secret itself is never typed into a workflow. Secrets are
  * stored scrambled and are never sent back to this page after saving — the
  * list below shows names only, and deleting one removes it for good.
@@ -104,8 +112,11 @@ export default function CredentialsPage() {
     }
     const fields: Record<string, string> = {};
     for (const field of typeDefinition.properties) {
-      const value = (newFields[field.name] ?? "").trim();
-      if (field.required && !value) {
+      const raw = newFields[field.name] ?? "";
+      // Secrets are stored exactly as typed — trimming silently changed
+      // passwords with leading/trailing spaces. Plain fields still trim.
+      const value = field.secret ? raw : raw.trim();
+      if (field.required && !value.trim()) {
         setFormError(`Fill in “${field.displayName}” — it is required for this kind of login.`);
         return;
       }
@@ -131,12 +142,17 @@ export default function CredentialsPage() {
       setNewName("");
       setNewFields({});
       setSavedNote(
-        `“${name}” is saved. The secret is stored scrambled and will never be shown again — not here, not anywhere.`,
+        typeof data?.note === "string" && data.note
+          ? `“${name}” is saved. ${data.note}`
+          : `“${name}” is saved but not tested yet. The secret is stored scrambled and will never be shown again — not here, not anywhere.`,
       );
       // The create response carries id/type/name only — never a secret —
       // so the new row can join the list without a refetch.
       if (typeof data?.id === "string") {
-        setCredentials((prev) => [...prev, { id: data.id, type: newType, name }]);
+        setCredentials((prev) => [
+          ...prev.filter((c) => c.id !== data.id),
+          { id: data.id, type: newType, name },
+        ]);
       }
     } catch {
       setFormError("The login could not be saved. Please try again.");
@@ -146,7 +162,12 @@ export default function CredentialsPage() {
   };
 
   const deleteCredential = async (credential: CredentialRow) => {
-    if (!window.confirm(`Delete the saved login “${credential.name}”? Any step using it will stop working until you save a new one.`)) {
+    const warning = credential.providerId
+      ? `Delete “${credential.name}”? This disconnects ${providerDisplayName(credential.providerId)} — its steps will stop working — and the key may still be live at ${providerDisplayName(credential.providerId)} because deleting here does not revoke it there.`
+      : credential.type === "googleOAuth2"
+        ? `Delete “${credential.name}”? This disconnects every Google app, and the key may still be live at Google because deleting here does not revoke it there.`
+        : `Delete the saved login “${credential.name}”? Any step using it will stop working until you save a new one.`;
+    if (!window.confirm(warning)) {
       return;
     }
     setDeletingId(credential.id);
@@ -255,7 +276,7 @@ export default function CredentialsPage() {
                 </div>
               ) : credentials.length === 0 ? (
                 <p className="mt-4 border-y border-[var(--border)] px-4 py-5 text-center text-xs text-muted">
-                  No saved logins yet. Save your first one below.
+                  {error ? "Your saved logins could not be loaded — refresh the page to try again." : "No saved logins yet. Save your first one below."}
                 </p>
               ) : (
                 <div className="mt-4 border-t border-[var(--border)]">
@@ -265,6 +286,12 @@ export default function CredentialsPage() {
                         <p className="truncate text-xs font-semibold text-foreground">{credential.name}</p>
                         <p className="mt-0.5 text-[10px] text-muted">
                           {CREDENTIAL_TYPES[credential.type]?.displayName ?? credential.type}
+                          {credential.providerId
+                            ? ` — ${credential.detached ? "disconnected from" : "connected to"} ${providerDisplayName(credential.providerId)}`
+                            : credential.detached
+                              ? " — disconnected"
+                              : ""}
+                          {credential.testedAt ? " — tested" : " — not tested"}
                         </p>
                       </div>
                       <Button
@@ -408,7 +435,11 @@ export default function CredentialsPage() {
                 className="mt-2 w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-foreground"
               >
                 <option value="">No login — the address is public</option>
-                {credentials.map((credential) => (
+                {credentials
+                  .filter((credential) =>
+                    ["httpBasicAuth", "httpHeaderAuth", "oAuth2Api"].includes(credential.type),
+                  )
+                  .map((credential) => (
                   <option key={credential.id} value={credential.id}>
                     {credential.name} ({CREDENTIAL_TYPES[credential.type]?.displayName ?? credential.type})
                   </option>
@@ -477,7 +508,7 @@ export default function CredentialsPage() {
                 </li>
                 <li>
                   <span className="font-semibold text-foreground">
-                    In the Workflow Builder, add an HTTP Request step.
+                    In the Agent Builder, add an HTTP Request step.
                   </span>{" "}
                   It is the step that talks to other apps. Place it where the answer is needed.
                 </li>

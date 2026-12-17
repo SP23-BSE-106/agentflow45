@@ -80,15 +80,17 @@ export default function DashboardPage() {
 
   // "Your files" headline is the count of pieces your agents can read —
   // the stored size is secondary detail, not the headline.
-  const filesValue = loading ? "—" : rag?.chunks ? `${rag.chunks} pieces` : "No files yet";
-  const filesDetail = !rag?.chunks
-    ? "Upload files so your agents can read them"
-    : `${rag.chunks} pieces your agents can read · about ${formatBytes(embeddingBytes)} of file text stored`;
+  const filesValue = loading || error ? "—" : rag?.chunks ? `${rag.chunks} pieces` : "No files yet";
+  const filesDetail = error
+    ? "Could not be loaded"
+    : !rag?.chunks
+      ? "Upload files so your agents can read them"
+      : `${rag.chunks} pieces your agents can read · about ${formatBytes(embeddingBytes)} of search data stored`;
 
   const stats = [
-    { icon: Bot, title: "Your agents", value: loading ? "—" : String(agents.length), detail: `${agents.filter((agent) => agent.status === "active").length} running` },
-    { icon: History, title: "Runs", value: loading ? "—" : String(runs?.total ?? 0), detail: runs ? `${runs.succeeded} worked · ${runs.failed} didn't work` : "No runs yet" },
-    { icon: KeyRound, title: "App passwords", value: loading ? "—" : String(activeKeys), detail: "Passwords for other apps" },
+    { icon: Bot, title: "Your agents", value: loading || error ? "—" : String(agents.length), detail: error ? "Could not be loaded" : `${agents.filter((agent) => agent.status === "active").length} running` },
+    { icon: History, title: "Runs", value: loading || !runs ? "—" : String(runs.total), detail: runs ? `${runs.succeeded} worked · ${runs.failed} didn't work` : loading ? "Loading…" : "Could not be loaded" },
+    { icon: KeyRound, title: "App passwords", value: loading || error ? "—" : String(activeKeys), detail: error ? "Could not be loaded" : "Passwords for other apps" },
     { icon: FolderOpen, title: "Your files", value: filesValue, detail: filesDetail },
   ];
 
@@ -197,7 +199,7 @@ export default function DashboardPage() {
                   Loading your recent work…
                 </p>
               )}
-              {recentFlows.length === 0 && !loading && (
+              {recentFlows.length === 0 && !loading && !error && (
                 <p className="border-t border-[var(--border)] py-4 text-xs text-[var(--muted)]">
                   You have no agents yet.{" "}
                   <Link href="/dashboard/agents/create" className="font-semibold">

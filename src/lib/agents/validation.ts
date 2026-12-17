@@ -37,7 +37,7 @@ export const SYSTEM_PROMPT_MAX_LENGTH = 41000 // 40,000-char prompt + 1,000 head
 export const GREETING_MAX_LENGTH = 500
 
 export type AgentFieldValues = {
-  role?: AgentRole
+  role?: AgentRole | null
   systemPrompt?: string
   /** Support workflow (D4): the agent's opening greeting. */
   greeting?: string
@@ -68,8 +68,11 @@ export function validateAgentFields(body: unknown): AgentFieldValidation {
   const fields: AgentFieldValues = {}
   if (!isRecord(body)) return { ok: false, errors: ['Request body must be an object.'], fields }
 
-  if ('role' in body && body.role !== undefined && body.role !== null) {
-    if (typeof body.role !== 'string' || !(AGENT_ROLES as string[]).includes(body.role)) {
+  if ('role' in body && body.role !== undefined) {
+    if (body.role === null || body.role === '') {
+      // Explicit clear: "No set job yet" must actually remove the job.
+      fields.role = null
+    } else if (typeof body.role !== 'string' || !(AGENT_ROLES as string[]).includes(body.role)) {
       errors.push(`role must be one of: ${AGENT_ROLES.join(', ')}.`)
     } else {
       fields.role = body.role as AgentRole

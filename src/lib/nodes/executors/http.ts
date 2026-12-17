@@ -31,6 +31,8 @@
  */
 
 import { fetchPinnedUrl } from '@/lib/ssrf'
+import { credentialMeta } from '@/lib/credentials/store'
+import { scrubSecrets } from '@/lib/integrations/errors'
 import { itemFromJson } from '@/lib/nodes/items'
 import { renderTemplateValue } from '@/lib/expression/engine'
 import { buildItemScope } from './context'
@@ -77,14 +79,32 @@ export function buildCredentialHeaders(
   for (const [typeName, credentialId] of Object.entries(refs)) {
     const fields = ctxCredentials?.get(credentialId)
     if (!fields) throw new Error(`HTTP node: credential "${credentialId}" (${typeName}) was not resolved.`)
+    // The stored row's real type must match what the node asked for: a
+    // mismatched row would otherwise send empty/garbage auth silently.
+    const meta = credentialMeta(fields)
+    if (meta && meta.credentialType !== typeName) {
+      throw new Error(
+        `HTTP node: credential "${credentialId}" is a ${meta.credentialType} credential, not ${typeName}. Pick a ${typeName} sign-in instead.`,
+      )
+    }
+    if (meta?.detached) {
+      throw new Error(`HTTP node: credential "${credentialId}" (${typeName}) is disconnected. Reconnect it before running.`)
+    }
+    const requireField = (field: string): string => {
+      const value = typeof fields[field] === 'string' ? (fields[field] as string).trim() : ''
+      if (!value) {
+        throw new Error(`HTTP node: credential "${credentialId}" (${typeName}) has no ${field}. Re-enter the sign-in.`)
+      }
+      return value
+    }
     if (typeName === 'httpBasicAuth') {
-      const username = String(fields.username ?? '')
-      const password = String(fields.password ?? '')
+      const username = requireField('username')
+      const password = requireField('password')
       out.Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
     } else if (typeName === 'httpHeaderAuth') {
-      const name = String(fields.name ?? '')
-      const value = String(fields.value ?? '')
-      if (name) out[name] = value
+      const name = requireField('name')
+      const value = requireField('value')
+      out[name] = value
     } else if (typeName === 'oAuth2Api') {
       const token = String(fields.accessToken ?? '')
       // No token, no request: sending it unauthenticated would look like
@@ -159,7 +179,7 @@ export const executeHttpNode: NodeExecutor = async ({ config, items, ctx }) => {
       response = await fetchGuarded(url, method, headers, body, Object.keys(credentialHeaders))
     } catch (error) {
       const message = error instanceof Error ? error.message : 'HTTP node failed.'
-      throw new Error(`HTTP node failed: ${message}`)
+      throw new Error(`HTTP node failed: ${scrubSecrets(message)}`)
     }
     if (response.status < 200 || response.status >= 300) {
       // No URL in the message: a URL can carry a token in its query

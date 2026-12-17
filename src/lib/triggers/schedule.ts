@@ -70,7 +70,11 @@ function parseField(
   for (const rawPart of parts) {
     const part = rawPart.trim().toLowerCase()
     if (!part) throw new Error(`Empty value in cron field ${fieldIndex + 1}`)
-    const [rangeText, stepText] = part.split('/')
+    const slashParts = part.split('/')
+    if (slashParts.length > 2) {
+      throw new Error(`Bad value "${rawPart}" in cron field ${fieldIndex + 1}`)
+    }
+    const [rangeText, stepText] = slashParts
     const step = stepText === undefined ? 1 : Number(stepText)
     if (!Number.isInteger(step) || step < 1) {
       throw new Error(`Bad step "${stepText}" in cron field ${fieldIndex + 1}`)
@@ -81,7 +85,11 @@ function parseField(
       start = min
       end = max
     } else if (rangeText.includes('-')) {
-      const [a, b] = rangeText.split('-')
+      const dashParts = rangeText.split('-')
+      if (dashParts.length !== 2 || !dashParts[0] || !dashParts[1]) {
+        throw new Error(`Bad range "${rawPart}" in cron field ${fieldIndex + 1}`)
+      }
+      const [a, b] = dashParts
       start = resolveValue(a, names, fieldIndex)
       end = resolveValue(b, names, fieldIndex)
     } else {
@@ -108,6 +116,9 @@ function resolveValue(
 ): number {
   const lower = text.toLowerCase()
   if (names && lower in names) return names[lower]
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`Bad value "${text}" in cron field ${fieldIndex + 1}`)
+  }
   const n = Number(text)
   if (!Number.isInteger(n)) {
     throw new Error(`Bad value "${text}" in cron field ${fieldIndex + 1}`)
@@ -236,6 +247,36 @@ export function nextRun(
   while (candidate.getTime() <= limit) {
     if (isDue(cron, candidate, timezone)) return candidate
     candidate = new Date(candidate.getTime() + 60_000)
+  }
+  return null
+}
+
+/**
+ * The most recent due minute in (since, now], or null. The production
+ * sweep runs once a day (Vercel Hobby cron), so an exact-minute check
+ * would mean a 09:00 schedule NEVER fires unless the sweep lands on
+ * 09:00. The sweep instead asks "was a slot due since the last fire?"
+ * and fires once for the latest missed slot — catch-up, not a replay
+ * of every missed slot. Bounded to a 7-day lookback so a long-dead
+ * schedule does not fire for ancient slots.
+ */
+export function dueSlotSince(
+  cron: ParsedCron,
+  since: Date,
+  now: Date = new Date(),
+  timezone?: string,
+): Date | null {
+  const floor = Math.max(since.getTime(), now.getTime() - 7 * 24 * 60 * 60 * 1000)
+  let candidate = new Date(now.getTime())
+  candidate.setUTCSeconds(0, 0)
+  // The current minute's slot counts even when `since` falls inside
+  // it (a schedule created seconds ago for * * * * * is due now);
+  // the sweep's already-fired-this-minute guard prevents a refire.
+  if (since.getTime() <= now.getTime() && isDue(cron, candidate, timezone)) return candidate
+  candidate = new Date(candidate.getTime() - 60_000)
+  while (candidate.getTime() > floor) {
+    if (isDue(cron, candidate, timezone)) return candidate
+    candidate = new Date(candidate.getTime() - 60_000)
   }
   return null
 }

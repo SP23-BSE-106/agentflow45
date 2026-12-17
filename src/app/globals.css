@@ -873,3 +873,73 @@ code {
 .react-flow__controls-button:hover {
   background: var(--surface-2);
 }
+
+/* ---------- workspace accent (appearance.accent) ----------
+   DashboardLayout stamps data-accent on <html> from the saved
+   workspace setting; Settings applies it immediately on change.
+   'emerald' is the brand default already defined above, so it needs
+   no override block. Each choice re-points only the accent family. */
+[data-accent="blue"] {
+  --accent: #1d4ed8;
+  --accent-strong: #1e40af;
+  --accent-hover: #1e40af;
+  --accent-muted: rgb(29 78 216 / 0.08);
+  --btn-bg: #1d4ed8;
+  --btn-bg-hover: #1e40af;
+}
+[data-theme="dark"][data-accent="blue"] {
+  --accent: #60a5fa;
+  --accent-strong: #93c5fd;
+  --accent-hover: #1d4ed8;
+  --accent-muted: rgb(96 165 250 / 0.12);
+  --btn-bg: #2563eb;
+  --btn-bg-hover: #1d4ed8;
+}
+[data-accent="violet"] {
+  --accent: #6d28d9;
+  --accent-strong: #5b21b6;
+  --accent-hover: #5b21b6;
+  --accent-muted: rgb(109 40 217 / 0.08);
+  --btn-bg: #6d28d9;
+  --btn-bg-hover: #5b21b6;
+}
+[data-theme="dark"][data-accent="violet"] {
+  --accent: #a78bfa;
+  --accent-strong: #c4b5fd;
+  --accent-hover: #6d28d9;
+  --accent-muted: rgb(167 139 250 / 0.12);
+  --btn-bg: #7c3aed;
+  --btn-bg-hover: #6d28d9;
+}
+[data-accent="amber"] {
+  --accent: #b45309;
+  --accent-strong: #92400e;
+  --accent-hover: #92400e;
+  --accent-muted: rgb(180 83 9 / 0.08);
+  --btn-bg: #b45309;
+  --btn-bg-hover: #92400e;
+}
+[data-theme="dark"][data-accent="amber"] {
+  --accent: #fbbf24;
+  --accent-strong: #fcd34d;
+  --accent-hover: #b45309;
+  --accent-muted: rgb(251 191 36 / 0.12);
+  --btn-bg: #d97706;
+  --btn-bg-hover: #b45309;
+}
+[data-accent="rose"] {
+  --accent: #be123c;
+  --accent-strong: #9f1239;
+  --accent-hover: #9f1239;
+  --accent-muted: rgb(190 18 60 / 0.08);
+  --btn-bg: #be123c;
+  --btn-bg-hover: #9f1239;
+}
+[data-theme="dark"][data-accent="rose"] {
+  --accent: #fb7185;
+  --accent-strong: #fda4af;
+  --accent-hover: #be123c;
+  --accent-muted: rgb(251 113 133 / 0.12);
+  --btn-bg: #e11d48;
+  --btn-bg-hover: #be123c;
+}

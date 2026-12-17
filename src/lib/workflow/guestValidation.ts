@@ -51,7 +51,7 @@ function blockedReason(type: string): string {
   }
   return (
     BLOCKED_NODE_REASONS[type] ??
-    `The ${type} step is an automation step that guests cannot run — log in to run it, or rebuild it with the basic steps (Start, AI, File search, Web call, Choice, Finish).`
+    `The ${type} step is an app step that guests cannot run — log in to run it, or rebuild it with the basic steps (Start, AI, File search, Web call, Choice, Finish).`
   )
 }
 

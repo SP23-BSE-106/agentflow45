@@ -90,7 +90,8 @@ export const DEVTOOLS_DEFINITIONS: ConnectorDefinition[] = [
     category: 'Developer Tools',
     logoSlug: 'linear',
     credentialType: 'apiToken',
-    auth: { kind: 'token', field: 'token', placement: 'header' },
+    // Linear personal API keys are sent bare; Bearer is for OAuth tokens.
+    auth: { kind: 'token', field: 'token', placement: 'header', prefix: '' },
     baseUrl: 'https://api.linear.app',
     operations: [
       {
@@ -110,7 +111,8 @@ export const DEVTOOLS_DEFINITIONS: ConnectorDefinition[] = [
     category: 'Developer Tools',
     logoSlug: 'jira',
     credentialType: 'jiraAuth',
-    auth: { kind: 'oauth2', field: 'accessToken', placement: 'header' },
+    // API token + email = Basic; a bare OAuth access token = Bearer.
+    auth: { kind: 'oauth2', field: 'accessToken', placement: 'header', basicEmailField: 'email' },
     baseUrl: 'https://jira.example.invalid',
     baseUrlField: 'baseUrl',
     operations: [

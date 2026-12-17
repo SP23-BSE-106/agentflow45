@@ -56,6 +56,9 @@ export function SupportChatWidget() {
         setSuggestions(reply.suggestions);
       })
       .catch((reason: unknown) => {
+        // Let a later reopen retry the opening instead of leaving a
+        // permanently dead chat after one transient failure.
+        openingRequested.current = false;
         setError(reason instanceof Error ? reason.message : "Support chat is temporarily unavailable.");
       })
       .finally(() => setLoading(false));

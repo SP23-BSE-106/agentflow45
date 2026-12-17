@@ -30,6 +30,7 @@ import { ProviderKeyField } from "@/components/byok/ProviderKeyField";
 import { AGENT_ROLES } from "@/lib/agents/validation";
 import { derivePersona, isAgentPersona, type AgentPersona } from "@/lib/workflow/persona";
 import CredentialPrompt from "@/components/credentials/CredentialPrompt";
+import { linkCredentialToWorkflow } from "@/lib/credentials/linkSaved";
 import { CREDENTIAL_TYPES } from "@/lib/credentials/types";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -510,8 +511,13 @@ export default function CreateAgentPage() {
   // Detach only: removing a file from this agent never deletes it from
   // Your Files — deletion happens only in the Files section.
   const removeDocument = (id: string) => {
+    // The row id is local; selection holds the server documentId.
+    // Drop both, or a removed file stayed selected and still got linked.
+    const removed = uploadedDocuments.find((doc) => doc.id === id);
     setUploadedDocuments((prev) => prev.filter((doc) => doc.id !== id));
-    setSelectedDocumentIds((prev) => prev.filter((docId) => docId !== id));
+    setSelectedDocumentIds((prev) =>
+      prev.filter((docId) => docId !== id && docId !== removed?.documentId),
+    );
   };
 
   // ── Step 1 → Generate ──────────────────────────────────────────────────────
@@ -747,6 +753,9 @@ export default function CreateAgentPage() {
           workflow,
           systemPrompt: savePersona.systemPrompt,
           role: savePersona.role,
+          // The edited greeting must travel too, or the server derives
+          // a different one and the edit is silently lost.
+          greeting: savePersona.greeting, 
           llmProvider: provider,
           userApiKey: apiKey || undefined,
           status: "draft",
@@ -1188,9 +1197,20 @@ export default function CreateAgentPage() {
                   <CredentialPrompt
                     missing={missingCredentials}
                     signedIn={signedIn === true}
-                    onSaved={(type) =>
-                      setMissingCredentials((prev) => prev.filter((t) => t !== type))
-                    }
+                    onSaved={(entry, credentialId) => {
+                      // Link the saved connection into its steps now:
+                      // with an older connection of the same type also
+                      // in the vault, auto-resolution picks neither.
+                      if (credentialId) {
+                        setWorkflow((prev) =>
+                          prev
+                            ? (linkCredentialToWorkflow(prev as never, entry, credentialId)
+                                .workflow as typeof prev)
+                            : prev,
+                        );
+                      }
+                      setMissingCredentials((prev) => prev.filter((t) => t !== entry));
+                    }}
                     onSkip={() => setCredentialsSkipped(true)}
                   />
                 </div>
@@ -1204,8 +1224,8 @@ export default function CreateAgentPage() {
                       {missingCredentials
                         .map((t) => CREDENTIAL_TYPES[t]?.displayName ?? t)
                         .join(' and ')}
-                      . Connect {missingCredentials.length > 1 ? 'them' : 'it'} in Settings →
-                      Credentials before running, or those steps will fail.
+                      . Connect {missingCredentials.length > 1 ? 'them' : 'it'} on the Credentials page
+                      before running, or those steps will fail.
                     </span>
                   </span>
                 </div>
@@ -1308,7 +1328,7 @@ export default function CreateAgentPage() {
                     id="agent-tags"
                     type="text"
                     className="input"
-                    placeholder="support, email, automation"
+                    placeholder="support, email, replies"
                     value={tags}
                     onChange={(e) => setTags(e.target.value)}
                     autoComplete="off"
@@ -1542,8 +1562,8 @@ export default function CreateAgentPage() {
                       {missingCredentials
                         .map((t) => CREDENTIAL_TYPES[t]?.displayName ?? t)
                         .join(' and ')}
-                      . Connect {missingCredentials.length > 1 ? 'them' : 'it'} in Settings →
-                      Credentials before running, or those steps will fail.
+                      . Connect {missingCredentials.length > 1 ? 'them' : 'it'} on the Credentials page
+                      before running, or those steps will fail.
                     </p>
                   )}
                 </div>
@@ -1579,10 +1599,20 @@ export default function CreateAgentPage() {
                     setApiKey("");
                     setBaseUrl("");
                     setCustomModel("");
+                    if (savedAgent) setExistingNames((prev) => [...prev, savedAgent.name]);
                     setSavedAgent(null);
                     setGenerateError(null);
                     setMissingCredentials([]);
                     setCredentialsSkipped(false);
+                    // Nothing from the last agent carries into the next:
+                    // files, notes and mock/source state start clean.
+                    setSelectedDocumentIds([]);
+                    setUploadedDocuments([]);
+                    setKnowledgeBase("");
+                    setKnowledgeBaseEnabled(true);
+                    setIsMock(false);
+                    setWorkflowSource(null);
+                    setFidelity(null);
                   }}
                   className="text-[10px] text-[var(--muted)] hover:text-[var(--text)] underline underline-offset-2"
                 >

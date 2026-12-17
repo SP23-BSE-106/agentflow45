@@ -16,6 +16,8 @@
  */
 
 import { LLM_PROVIDERS, getProviderPreset, normalizeModelId, type LlmProviderPreset } from './llmProviders'
+import { fetchPinnedUrl } from './ssrf'
+import { isPublicHttpsUrl } from './byok'
 
 export type InferenceEndpoint = {
   url: string
@@ -119,6 +121,10 @@ export type CompletionResult = {
   failures?: InferenceFailure[]
   /** Token counts the answering provider reported (nulls when it reported none). Absent on failure. */
   usage?: CompletionUsage
+  /** Plain-words notes when the answer came from a failover candidate
+   * (an earlier configured key failed first) — substitution is surfaced,
+   * never silent. Absent when the first candidate answered. */
+  warnings?: string[]
 }
 
 /**
@@ -152,7 +158,23 @@ export function agentKeyLast4(key: AgentKey): string {
  * disable or delete a stored key.
  */
 export function deadKeyId(key: AgentKey): string {
-  return `${key.provider.trim().toLowerCase()}:${agentKeyLast4(key)}`
+  // Dedupe/dead-mark by a hash of the FULL key, not provider+last4:
+  // two different keys for one provider that happen to share their
+  // last 4 characters must not be treated as the same key (one dead
+  // key would silently disable the other). cyrb53 — the hash is an
+  // in-memory identity only, never persisted or shown.
+  let h1 = 0xdeadbeef
+  let h2 = 0x41c6ce57
+  const material = key.key ?? ''
+  for (let i = 0; i < material.length; i++) {
+    const ch = material.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  const hash = (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+  return `${key.provider.trim().toLowerCase()}:${hash}`
 }
 
 /**
@@ -176,7 +198,10 @@ export function endpointForAgentKey(agentKey: AgentKey): InferenceEndpoint | nul
   if (preset.id === 'custom') {
     // A custom key with no base URL has nowhere to send the request.
     const baseUrl = agentKey.baseUrl?.trim().replace(/\/+$/, '')
-    if (!baseUrl) return null
+    // Lane D: a custom base URL is fetched server-side with the key
+    // attached — a private/local target is SSRF, refused at build time
+    // (the fetch below is additionally DNS-pinned).
+    if (!baseUrl || !isPublicHttpsUrl(baseUrl)) return null
     const model = agentKey.model?.trim() || ''
     return {
       url: `${baseUrl}/chat/completions`,
@@ -382,7 +407,7 @@ export function extractUsage(data: unknown): CompletionUsage {
  * credits). Anthropic errors are {error:{type, message}} — the same object
  * shape, so the same parse takes the message string.
  */
-export function parseErrorMessage(body: string, response: Response): string {
+export function parseErrorMessage(body: string, response: { status: number; statusText?: string }): string {
   let message = body.slice(0, 300).replace(/\s+/g, ' ').trim()
   try {
     const parsed = JSON.parse(body) as
@@ -512,12 +537,30 @@ async function attemptEndpoint(
 
     try {
       const { headers, body } = buildRequest(endpoint, attemptModel, system, prompt, attemptTokens, temperature, jsonMode)
-      const response = await fetch(endpoint.url, {
-        method: 'POST',
-        headers,
-        body,
-        signal: AbortSignal.timeout(attemptTimeoutMs),
-      })
+      // Lane D: custom (caller-supplied) endpoints go through the
+      // DNS-pinned SSRF fetch — plain fetch would re-resolve and could
+      // be rebound to an internal address, and would follow redirects
+      // carrying the Authorization header to any origin.
+      const response = endpoint.baseUrl
+        ? await fetchPinnedUrl(endpoint.url, {
+            method: 'POST',
+            headers,
+            body,
+            timeoutMs: attemptTimeoutMs,
+            maxBytes: 4_194_304,
+            sensitiveHeaders: ['Authorization', 'x-api-key'],
+          }).then((pinned) => ({
+            ok: pinned.status >= 200 && pinned.status < 300,
+            status: pinned.status,
+            text: async () => pinned.text,
+            json: async () => JSON.parse(pinned.text) as unknown,
+          }))
+        : await fetch(endpoint.url, {
+            method: 'POST',
+            headers,
+            body,
+            signal: AbortSignal.timeout(attemptTimeoutMs),
+          })
 
       if (!response.ok) {
         const responseBody = await response.text().catch(() => '')
@@ -687,8 +730,21 @@ export async function chatCompletion(options: {
   // first candidate does not eat one of the capped tries.
   const rawCandidates: AgentKey[] =
     agentKeys && agentKeys.length > 0 ? agentKeys : agentKey?.key ? [agentKey] : []
-  const liveCandidates = rawCandidates.filter((candidate) => !(deadKeys?.has(deadKeyId(candidate))))
-  const skippedDead = rawCandidates.length - liveCandidates.length
+  // Honesty rule (connected-agents fix): when the user configured ANY
+  // key for this call, the walk NEVER falls through to server env keys.
+  // A dead configured key must fail visibly, not be masked by the
+  // server's key. Env keys answer only when no key was configured at
+  // all. `onlyAgentKeys` stays as the explicit form of the same rule.
+  const effectiveOnlyAgentKeys = onlyAgentKeys === true || rawCandidates.length > 0
+  const seenCandidateIds = new Set<string>()
+  const dedupedCandidates = rawCandidates.filter((candidate) => {
+    const id = deadKeyId(candidate)
+    if (seenCandidateIds.has(id)) return false
+    seenCandidateIds.add(id)
+    return true
+  })
+  const liveCandidates = dedupedCandidates.filter((candidate) => !(deadKeys?.has(deadKeyId(candidate))))
+  const skippedDead = dedupedCandidates.length - liveCandidates.length
   if (model) {
     endpoints = endpoints.filter((endpoint) => endpoint.model === normalizeModelId(model, endpoint.providerId))
     const anyCandidateServes = liveCandidates.some((candidate) => {
@@ -778,7 +834,7 @@ export async function chatCompletion(options: {
   if (skippedDead > 0) {
     // Visible, not silent: the trace names the key that was skipped and
     // why, so a later node that never tries it is explained.
-    for (const candidate of rawCandidates) {
+    for (const candidate of dedupedCandidates) {
       if (!deadKeys?.has(deadKeyId(candidate))) continue
       const endpoint = endpointForAgentKey(candidate)
       failures.push({
@@ -798,7 +854,7 @@ export async function chatCompletion(options: {
     if (!endpoint) {
       failures.push({
         provider: `agent key (${candidate.provider || 'unknown provider'})`,
-        message: onlyAgentKeys
+        message: effectiveOnlyAgentKeys
           ? 'No matching inference endpoint for this provider; skipping this saved key.'
           : 'No matching inference endpoint for this provider; using shared providers instead.',
         source,
@@ -811,7 +867,7 @@ export async function chatCompletion(options: {
     if (model && !agentEndpointCanServeModel(candidate, endpoint, model)) {
       failures.push({
         provider: `agent key (${candidate.provider || 'unknown provider'})`,
-        message: onlyAgentKeys
+        message: effectiveOnlyAgentKeys
           ? `The agent key is for model ${endpoint.model}, not the pinned model ${model}; skipping this saved key.`
           : `The agent key is for model ${endpoint.model}, not the pinned model ${model}; using shared providers instead.`,
         model: endpoint.model,
@@ -822,7 +878,13 @@ export async function chatCompletion(options: {
     }
     const outcome = await walk(endpoint, source, keyLast4)
     if (outcome.outcome === 'ok') {
-      return { text: outcome.text, model: outcome.model, provider: endpoint.name, ok: true, failures, usage: outcome.usage }
+      const warnings =
+        failures.length > 0
+          ? [
+              `Answered by ${endpoint.name} after ${failures.length} earlier configured key attempt(s) failed (${failures.map((f) => f.provider).join(', ')}). The first configured key did not answer.`,
+            ]
+          : undefined
+      return { text: outcome.text, model: outcome.model, provider: endpoint.name, ok: true, failures, usage: outcome.usage, ...(warnings ? { warnings } : {}) }
     }
     if (outcome.outcome === 'failFast') {
       return { text: '', model: null, provider: null, ok: false, failures }
@@ -832,7 +894,7 @@ export async function chatCompletion(options: {
     }
   }
 
-  if (onlyAgentKeys) {
+  if (effectiveOnlyAgentKeys) {
     return { text: '', model: null, provider: null, ok: false, failures }
   }
 

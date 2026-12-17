@@ -5,8 +5,8 @@ import { ObjectId } from 'mongodb'
 import { getDb } from '@/lib/mongo/mongo'
 import { rateLimit } from '@/lib/rateLimit'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { errorResponse } from '@/lib/api/errors'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { rethrowIfServerFault, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { errorResponse, logError } from '@/lib/api/errors'
 
 /**
  * POST / GET /api/agents/[id]/api-key — the per-agent app password (D3).
@@ -27,9 +27,11 @@ import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
  * Settings), the next POST issues a fresh one; that is the lost-key
  * recovery path.
  *
- * One key per agent: the insert is preceded by a lookup, and a cleanup
- * delete removes any older row for the same agent, so even two publishes
- * racing each other leave exactly one surviving key.
+ * One key per agent: the insert is preceded by a lookup; after insert
+ * the OLDEST row for the agent wins and every other row is deleted.
+ * Lane D: the old "keep mine, delete the rest" let two racing POSTs
+ * delete each other's row, returning two raw keys that were both dead.
+ * Keep-oldest means the loser honestly answers issued:false/key:null.
  *
  * The manual BR-20 cap (5 keys per user) does NOT apply here: one key per
  * agent is bounded by the user's agent count, and a user with 5 manual
@@ -73,7 +75,10 @@ async function getAuthenticatedUserId(): Promise<string | null> {
   if (!token) return null
   try {
     return String((await verifyJwtSession(token)).sub)
-  } catch {
+  } catch (error) {
+    // DB/config fault rethrows to the dispatcher's plain 503; only a
+    // genuinely invalid session reads as signed-out (merge round).
+    rethrowIfServerFault(error)
     return null
   }
 }
@@ -83,12 +88,20 @@ async function loadOwnedAgent(db: Awaited<ReturnType<typeof getDb>>, userId: str
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
     const userId = await getAuthenticatedUserId()
     if (!userId) return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    const rl = await rateLimit(`agents:api-key:read:${userId}`, { windowMs: 60_000, max: 60 })
+    if (!rl.ok) {
+      return NextResponse.json(
+        { error: 'Too many requests. Wait a minute and try again.', retryAfterMs: rl.retryAfterMs },
+        { status: 429 },
+      )
+    }
+    void request
 
     const { id } = await params
     if (!ObjectId.isValid(id)) {
@@ -105,7 +118,7 @@ export async function GET(
     if (!existing) return NextResponse.json({ exists: false, keyRecord: null })
     return NextResponse.json({ exists: true, keyRecord: toKeyRecord(existing) })
   } catch (e: unknown) {
-    console.error('[agents/api-key] Error:', e)
+    logError('[agents/api-key] Error:', e)
     return errorResponse(e)
   }
 }
@@ -176,8 +189,28 @@ export async function POST(
       lastUsedAt: null,
     })
 
-    // Keep at most one key per agent even if two publishes raced past the
-    // lookup above: drop any older row for this agent, keep the new one.
+    // Keep-oldest race resolution (see header): list every row for this
+    // agent oldest-first; the first survives, the rest are deleted. If
+    // a racing publish inserted first, THIS key is the loser — delete
+    // it and answer issued:false instead of handing out a dead key.
+    const rows = await keysCollection
+      .find({ userId: new ObjectId(userId), agentId: new ObjectId(id) })
+      .sort({ createdAt: 1, _id: 1 })
+      .toArray()
+    const winner = rows[0]
+    if (winner && String(winner._id) !== String(result.insertedId)) {
+      await keysCollection.deleteMany({
+        userId: new ObjectId(userId),
+        agentId: new ObjectId(id),
+        _id: { $ne: winner._id },
+      })
+      return NextResponse.json({
+        success: true,
+        issued: false,
+        key: null,
+        keyRecord: toKeyRecord(winner),
+      })
+    }
     await keysCollection.deleteMany({
       userId: new ObjectId(userId),
       agentId: new ObjectId(id),
@@ -197,7 +230,7 @@ export async function POST(
       },
     })
   } catch (e: unknown) {
-    console.error('[agents/api-key] Error:', e)
+    logError('[agents/api-key] Error:', e)
     return errorResponse(e)
   }
 }

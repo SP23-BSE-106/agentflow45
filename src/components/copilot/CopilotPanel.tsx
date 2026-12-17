@@ -23,6 +23,7 @@
 import { useCallback, useState } from 'react'
 import type { WorkflowDefinition } from '@/lib/workflow/canonical'
 import CredentialPrompt from '@/components/credentials/CredentialPrompt'
+import { linkCredentialToWorkflow } from '@/lib/credentials/linkSaved'
 
 type Tab = 'plan' | 'edit' | 'debug' | 'optimize'
 
@@ -290,7 +291,7 @@ export default function CopilotPanel({ definition, onDefinitionChange }: Copilot
 
       {tab === 'plan' && (
         <div className="flex flex-col gap-2">
-          <label htmlFor="copilot-prompt">Describe the automation in plain words</label>
+          <label htmlFor="copilot-prompt">Describe the agent in plain words</label>
           <textarea
             className="textarea"
             id="copilot-prompt"
@@ -301,7 +302,7 @@ export default function CopilotPanel({ definition, onDefinitionChange }: Copilot
             disabled={busy}
           />
           <button type="button" className="btn btn-primary active:scale-[0.97]" onClick={plan} disabled={busy || !prompt.trim()}>
-            {busy ? 'Planning…' : 'Plan workflow'}
+            {busy ? 'Planning…' : 'Plan agent'}
           </button>
           {reply?.ok && reply.plan && (
             <div>
@@ -309,7 +310,7 @@ export default function CopilotPanel({ definition, onDefinitionChange }: Copilot
               {reply.plan.missing.length > 0 && (
                 <p>Left out: {reply.plan.missing.join(' ')}</p>
               )}
-              {reply.definition && <p>Valid canonical workflow, hash {reply.hash?.slice(0, 12)}…</p>}
+              {reply.definition && <p>Valid agent plan, hash {reply.hash?.slice(0, 12)}…</p>}
             </div>
           )}
         </div>
@@ -330,7 +331,7 @@ export default function CopilotPanel({ definition, onDefinitionChange }: Copilot
           <button type="button" className="btn btn-primary active:scale-[0.97]" onClick={() => edit(false)} disabled={busy || !instruction.trim() || !definition}>
             {busy ? 'Reading…' : 'Propose change'}
           </button>
-          {!definition && <p>Load a workflow first — there is nothing to edit yet.</p>}
+          {!definition && <p>Load an agent first — there is nothing to edit yet.</p>}
           {patch && (
             <div>
               <p>{patch.summary}</p>
@@ -442,7 +443,7 @@ export default function CopilotPanel({ definition, onDefinitionChange }: Copilot
           <button type="button" className="btn btn-primary active:scale-[0.97]" onClick={optimize} disabled={busy || !definition}>
             {busy ? 'Checking…' : 'Check for waste'}
           </button>
-          {!definition && <p>Load a workflow first — there is nothing to check yet.</p>}
+          {!definition && <p>Load an agent first — there is nothing to check yet.</p>}
           {reply?.ok && reply.report && (
             <div>
               <p>{reply.report.summary}</p>
@@ -464,14 +465,22 @@ export default function CopilotPanel({ definition, onDefinitionChange }: Copilot
         <div className="mt-3">
           <CredentialPrompt
             missing={missingNow}
-            onSaved={(type) => setMissingNow((prev) => prev.filter((t) => t !== type))}
+            onSaved={(entry, credentialId) => {
+              if (credentialId && definition && onDefinitionChange) {
+                onDefinitionChange(
+                  linkCredentialToWorkflow(definition as never, entry, credentialId)
+                    .workflow as typeof definition,
+                )
+              }
+              setMissingNow((prev) => prev.filter((t) => t !== entry))
+            }}
             onSkip={() => setCredentialsSkipped(true)}
           />
         </div>
       )}
       {credentialsSkipped && missingNow.length > 0 && (
         <p className="mt-3">
-          This workflow can&apos;t run yet — it still needs its connections. Add them in Settings →
+          This agent can&apos;t run yet — it still needs its connections. Add them in Settings →
           Credentials before running, or those steps will fail.
         </p>
       )}

@@ -18,6 +18,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
@@ -55,6 +56,8 @@ async function requireUser(): Promise<{ userId: string } | NextResponse> {
 function emptyPayload() {
   return {
     guest: true,
+    // The daily series window; totals cover every fetched run.
+    windowDays: 30,
     totals: {
       total: 0,
       execTotal: 0,
@@ -94,6 +97,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
   }
   const optional = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (optional instanceof NextResponse) return optional
   if (optional === 'invalid') return loginRequiredResponse()
   if (optional === 'guest') return NextResponse.json(emptyPayload())
 
@@ -151,6 +156,11 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     guest: false,
+    // `days` windows only the daily series (and daily cost); totals,
+    // per-agent and step figures cover every fetched run. Say so in
+    // the payload instead of letting a caller assume all figures are
+    // windowed.
+    windowDays: days,
     truncated: rows.length >= ROW_LIMIT,
     totals: summarizeRuns(runs),
     byAgent: summarizeByAgent(runs),
@@ -234,13 +244,27 @@ export async function POST(request: NextRequest) {
     if (!run) return NextResponse.json({ error: 'Run not found.' }, { status: 404 })
     if (!agentId && typeof run.agentId === 'string') agentId = run.agentId
   }
+  // Lane D: a named agent must be the caller's own, run or no run —
+  // otherwise cost history can be attributed to another user's agent.
+  if (agentId) {
+    if (!ObjectId.isValid(agentId)) {
+      return NextResponse.json({ error: 'Invalid agent id.' }, { status: 400 })
+    }
+    const db = await getDb()
+    const agent = await db
+      .collection('agents')
+      .findOne({ _id: new ObjectId(agentId) }, { projection: { userId: 1 } })
+    if (agent && String(agent.userId) !== auth.userId) {
+      return NextResponse.json({ error: 'Agent not found.' }, { status: 404 })
+    }
+  }
 
   try {
     const db = await getDb()
     const id = await recordModelCall(db, { ...call, userId: auth.userId, agentId })
     return NextResponse.json({ ok: true, id }, { status: 201 })
   } catch (error) {
-    console.warn('[analytics] could not record model call:', error)
+    logError('[analytics] could not record model call:', error)
     return NextResponse.json({ error: 'Could not record the model call.' }, { status: 500 })
   }
 }

@@ -19,8 +19,10 @@
  *   Google key. The real chatCompletion pin filter itself is proven by
  *   the standalone script (lane-a-m4-check.cjs), because the phase-3
  *   LLM fake replaces the whole llm module.
- * - M15: runAskNode forwards the run's agentKey to the teammate's call,
- *   and a stored-key-only run with an Ask step answers at the Ask step.
+ * - M15: runAskNode answers on the TEAMMATE's own key chain (connected-
+ *   agents strictness: the asker's run key is never forwarded; only an
+ *   explicit caller BYOK key, source 'caller', overrides), and a
+ *   stored-key-only run with an Ask step answers at the Ask step.
  * - M2/M3 (static): the builder's LLM panel reuses ProviderKeyField,
  *   stores a provider reference (llmProvider) and a model, lists no
  *   non-registry model id, and stores no key material in the step config.
@@ -283,7 +285,13 @@ test('step-keys: Classify Intent uses the agent provider key saved in Settings',
   assert.ok(!JSON.stringify(body).includes('sk-test-classifier-settings-5555'), 'Settings key leaked into the response')
 })
 
-test('step-keys M15: runAskNode forwards the run agentKey to the teammate call', async () => {
+test('step-keys M15: ask step answers on the connected agent own key, never the asker run key', async () => {
+  // Connected-agents strictness replaced the old M15 forwarding: the
+  // teammate answers on ITS OWN chain (agent-saved > stored for its
+  // provider). The asker's run key (here a stored-source Google key)
+  // must not be substituted behind the teammate's back; only an
+  // explicit caller BYOK key (source 'caller') overrides — proven by
+  // the second ask below.
   const askerId = new ObjectId()
   const teammateId = new ObjectId()
   await dbFake.__db.collection('agents').insertOne({
@@ -296,28 +304,48 @@ test('step-keys M15: runAskNode forwards the run agentKey to the teammate call',
     _id: teammateId,
     userId: jwtFake.USER_A_ID,
     name: 'Teammate',
+    llmProvider: 'openai',
+    userApiKey: encrypt('<redacted>'),
+    model: 'gpt-4o-mini',
     createdAt: new Date(),
   })
+  const askNode = { id: 'n-ask', name: 'Ask', type: 'ask', config: { to: 'Teammate', text: 'What is the plan?' } }
   const result = await nodeRunner.runWorkflowNode({
-    node: { id: 'n-ask', name: 'Ask', type: 'ask', config: { to: 'Teammate', text: 'What is the plan?' } },
+    node: askNode,
     userId: jwtFake.USER_A_ID,
     input: 'What is the plan?',
     originalInput: 'What is the plan?',
     workflowRunId: 'run-test-ask-1',
     fromAgentId: String(askerId),
-    agentKey: { provider: 'google', key: 'test-ask-key-1212', model: 'gemini-3.5-flash-lite' },
+    agentKey: { provider: 'google', key: 'test-ask-key-1212', model: 'gemini-3.5-flash-lite', source: 'stored' },
   })
   assert.strictEqual(result.ok, true, `ask node failed: ${result.error || result.summary}`)
   assert.strictEqual(result.state, 'TEST-LLM-ANSWER', 'ask node did not return the teammate reply')
-  const calls = llmFake.__calls()
+  const calls = llmFake.__calls().filter((c) => !llmFake.isCriticCall(c))
   assert.ok(calls.length >= 1, 'the teammate call never reached the model')
   const last = calls[calls.length - 1]
-  assert.strictEqual(last.agentKey.provider, 'google', 'the teammate call did not receive the run key provider')
-  assert.strictEqual(last.agentKey.key, 'test-ask-key-1212', 'the teammate call did not receive the run key')
-  // The question and reply are recorded, and no key material is in them.
-  const messages = dbFake.__dump('agent_messages')
-  assert.strictEqual(messages.length, 2, `expected a question + a reply message, got ${messages.length}`)
-  assert.ok(!JSON.stringify(messages).includes('test-ask-key-1212'), 'run key leaked into the recorded messages')
+  assert.strictEqual(last.agentKey.provider, 'openai', 'the teammate call must run on the teammate own provider, not the asker run key')
+  assert.strictEqual(last.agentKey.key, '<redacted>', 'the teammate call must use the teammate saved key')
+  // An explicit caller BYOK key is the one override that still wins.
+  const callerResult = await nodeRunner.runWorkflowNode({
+    node: askNode,
+    userId: jwtFake.USER_A_ID,
+    input: 'What is the plan?',
+    originalInput: 'What is the plan?',
+    workflowRunId: 'run-test-ask-1',
+    fromAgentId: String(askerId),
+    agentKey: { provider: 'google', key: 'test-ask-key-1212', model: 'gemini-3.5-flash-lite', source: 'caller' },
+  })
+  assert.strictEqual(callerResult.ok, true, `caller ask node failed: ${callerResult.error || callerResult.summary}`)
+  const callerCalls = llmFake.__calls().filter((c) => !llmFake.isCriticCall(c))
+  const callerLast = callerCalls[callerCalls.length - 1]
+  assert.strictEqual(callerLast.agentKey.provider, 'google', 'an explicit caller key must override the teammate chain')
+  assert.strictEqual(callerLast.agentKey.key, 'test-ask-key-1212', 'the explicit caller key value is wrong')
+  // The asked agent's runs are recorded as child run rows, and no key
+  // material is in them.
+  const childRows = dbFake.__dump('workflow_runs').filter((r) => String(r.agentId) === String(teammateId))
+  assert.strictEqual(childRows.length, 2, `expected two asked-agent run rows, got ${childRows.length}`)
+  assert.ok(!JSON.stringify(childRows).includes('test-ask-key-1212'), 'run key leaked into the recorded runs')
 })
 
 test('step-keys M15: a stored-key-only run answers at the Ask step', async () => {

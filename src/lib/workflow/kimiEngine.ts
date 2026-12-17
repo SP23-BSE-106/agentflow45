@@ -512,12 +512,13 @@ export function planAddNode(graph: CommandContext, options: AddNodeOptions): Kim
       type: entry.type,
       description: entry.description,
       // §8: a files step is a linked rag node, not a bare card. The
-      // generate path produces config { topK: 3 }; the Helper builds
+      // generate path produces a rag config with no stamped topK (it
+      // inherits the workspace setting at runtime); the Helper builds
       // the same shape here. documentId scoping is Lane B/C's work
       // (POST /api/agents/generate accepts documentIds; the rag node
       // carries config.documentId) — this engine is pure and has no
       // document list, so it never invents a documentId.
-      ...(entry.type === "RAG Node" ? { config: { topK: 3 } } : {}),
+      ...(entry.type === "RAG Node" ? { config: {} } : {}),
     },
   };
 

@@ -18,6 +18,7 @@
 import { ObjectId } from 'mongodb'
 import { getDb } from '@/lib/mongo/mongo'
 import { chunkText } from '@/lib/rag/chunker'
+import { purgeDocumentsFromAgents } from '@/lib/rag/purgeDocuments'
 import { generateEmbeddings, EMBEDDING_MODEL, EMBEDDING_DIMENSION } from '@/lib/rag/embeddings'
 import { fetchUrlText } from './fetch'
 import {
@@ -33,6 +34,7 @@ import {
 } from './types'
 import { toObjectId } from '@/lib/mongo/objectId'
 import { encryptChunkText, decryptChunkText, hashChunkTokens } from '@/lib/rag/chunkCrypto'
+import { releaseCapSlot } from '@/lib/billing/capClaims'
 
 export { KNOWLEDGE_BASES_COLLECTION, KB_DOCUMENTS_COLLECTION, KB_CHUNKS_COLLECTION }
 
@@ -150,12 +152,20 @@ export async function renameKnowledgeBase(
     updates.name = name
   }
   if (input.description !== undefined) {
+    // Lane D: wrong type used to silently CLEAR the description and a
+    // long one was silently truncated. null/'' clears on purpose.
+    if (input.description !== null && typeof input.description !== 'string') {
+      throw new KbError(400, 'description must be text.')
+    }
+    if (typeof input.description === 'string' && input.description.trim().length > 500) {
+      throw new KbError(400, 'description must be at most 500 characters.')
+    }
     updates.description =
-      typeof input.description === 'string' && input.description.trim()
-        ? input.description.trim().slice(0, 500)
-        : ''
+      typeof input.description === 'string' ? input.description.trim() : ''
   }
-  if (Object.keys(updates).length === 0) return kb
+  if (Object.keys(updates).length === 0) {
+    throw new KbError(400, 'Nothing to update — send a name or description.')
+  }
   const db = await getDb()
   await db
     .collection(KNOWLEDGE_BASES_COLLECTION)
@@ -179,12 +189,26 @@ export async function deleteKnowledgeBase(
   const kb = await getKnowledgeBase(userId, kbId)
   if (!kb) return null
   const db = await getDb()
+  const doomed = await db
+    .collection(KB_DOCUMENTS_COLLECTION)
+    .find({ userId, knowledgeBaseId: kbId }, { projection: { _id: 1, documentKey: 1 } })
+    .toArray()
   const chunkResult = await db
     .collection(KB_CHUNKS_COLLECTION)
     .deleteMany({ userId, knowledgeBaseId: kbId })
   const docResult = await db
     .collection(KB_DOCUMENTS_COLLECTION)
     .deleteMany({ userId, knowledgeBaseId: kbId })
+  await purgeDocumentsFromAgents(db, userId, doomed.map((d) => String(d._id)))
+  // Free the plan slots these distinct documents held (Lane B).
+  const distinctDocs = new Set(
+    (doomed as Array<{ _id?: unknown; documentKey?: unknown }>).map((d) =>
+      typeof d.documentKey === 'string' && d.documentKey ? d.documentKey : String(d._id),
+    ),
+  )
+  for (let i = 0; i < distinctDocs.size; i++) {
+    await releaseCapSlot(db, { userId, kind: 'kb_document' })
+  }
   await db
     .collection(KNOWLEDGE_BASES_COLLECTION)
     .deleteOne({ _id: new ObjectId(String(kb._id)), userId })
@@ -217,33 +241,58 @@ async function ingestVersionChunks(
     throw new KbError(400, 'No text chunks generated from document.')
   }
   if (textChunks.length > MAX_KB_DOCUMENT_CHUNKS) {
+    // Honest cap: refused whole, never silently truncated to 500 chunks.
     throw new KbError(
       413,
-      `Document produces ${textChunks.length} chunks, over the maximum of ${MAX_KB_DOCUMENT_CHUNKS}. Split it into smaller documents.`,
+      `Document produces ${textChunks.length} chunks, over the maximum of ${MAX_KB_DOCUMENT_CHUNKS}, so nothing was stored. Split it into smaller documents.`,
     )
   }
   // generateEmbeddings throws instead of falling back to a fake vector, so
   // a failure here aborts the ingest before anything is stored.
   const vectors = await generateEmbeddings(textChunks, 4)
-  const db = await getDb()
-  const chunksColl = db.collection(KB_CHUNKS_COLLECTION)
-  for (const [index, vector] of vectors.entries()) {
-    if (!Array.isArray(vector) || vector.length !== EMBEDDING_DIMENSION) {
+  // Validate every vector BEFORE inserting any chunk, so a bad
+  // embedding cannot leave a partial set behind (merge round). The count
+  // must match 1:1 too: a short vector list used to store fewer chunks
+  // than the reported count, silently losing the document tail.
+  if (!Array.isArray(vectors) || vectors.length !== textChunks.length) {
+    throw new KbError(500, 'Embedding failed. Try again.')
+  }
+  for (const vector of vectors) {
+    if (
+      !Array.isArray(vector) ||
+      vector.length !== EMBEDDING_DIMENSION ||
+      !vector.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
       throw new KbError(500, 'Embedding failed. Try again.')
     }
-    await chunksColl.insertOne({
-      documentId,
-      userId,
-      knowledgeBaseId: kbId,
-      documentKey,
-      version,
-      chunkIndex: index,
-      text: encryptChunkText(textChunks[index]),
-      tokenHashes: hashChunkTokens(textChunks[index]),
-      embedding: vector,
-      embeddingModel: EMBEDDING_MODEL,
-      createdAt: new Date(),
-    } as never)
+  }
+  // Precompute every record (encryption + token hashes included) before
+  // the first insert, so an encryption failure also leaves nothing behind.
+  const records = vectors.map((vector, index) => ({
+    documentId,
+    userId,
+    knowledgeBaseId: kbId,
+    documentKey,
+    version,
+    chunkIndex: index,
+    chunkCount: textChunks.length,
+    text: encryptChunkText(textChunks[index]),
+    tokenHashes: hashChunkTokens(textChunks[index]),
+    embedding: vector,
+    embeddingModel: EMBEDDING_MODEL,
+    createdAt: new Date(),
+  }))
+  const db = await getDb()
+  const chunksColl = db.collection(KB_CHUNKS_COLLECTION)
+  try {
+    for (const record of records) {
+      await chunksColl.insertOne(record as never)
+    }
+  } catch (err) {
+    // Roll back the partial insert: orphan chunks with no document
+    // row would still be searchable (merge round).
+    await chunksColl.deleteMany({ documentId, userId }).catch(() => {})
+    throw err
   }
   return textChunks.length
 }
@@ -274,7 +323,7 @@ export async function addDocument(
       filename: input.source?.filename ?? name,
       ...(input.source?.url ? { url: input.source.url } : {}),
     },
-    preview: encryptChunkText(`${text.slice(0, 200)}...`),
+    preview: encryptChunkText(text.slice(0, 200) + (text.length > 200 ? '...' : '')),
     createdAt: now,
   }
   const db = await getDb()
@@ -348,7 +397,7 @@ export async function editDocument(
     version,
     name,
     source: prev.source,
-    preview: encryptChunkText(`${text.slice(0, 200)}...`),
+    preview: encryptChunkText(text.slice(0, 200) + (text.length > 200 ? '...' : '')),
     createdAt: new Date(),
   }
   try {
@@ -419,6 +468,10 @@ export async function deleteDocument(
   const kb = await getKnowledgeBase(userId, kbId)
   if (!kb) throw new KbError(404, 'Knowledge base not found.')
   const db = await getDb()
+  const doomed = await db
+    .collection(KB_DOCUMENTS_COLLECTION)
+    .find({ userId, knowledgeBaseId: kbId, documentKey }, { projection: { _id: 1 } })
+    .toArray()
   const chunkResult = await db
     .collection(KB_CHUNKS_COLLECTION)
     .deleteMany({ userId, knowledgeBaseId: kbId, documentKey })
@@ -426,6 +479,8 @@ export async function deleteDocument(
     .collection(KB_DOCUMENTS_COLLECTION)
     .deleteMany({ userId, knowledgeBaseId: kbId, documentKey })
   if ((docResult.deletedCount ?? 0) === 0) throw new KbError(404, 'Document not found.')
+  await purgeDocumentsFromAgents(db, userId, doomed.map((d) => String(d._id)))
+  await releaseCapSlot(db, { userId, kind: 'kb_document' })
   return {
     deleted: true,
     deletedVersions: docResult.deletedCount ?? 0,

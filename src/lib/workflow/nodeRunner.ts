@@ -76,6 +76,8 @@ import { getAgentGreeting } from '@/lib/agents/greeting'
 import type { RetrievalOutcome } from './citationPrompt'
 import { citationInstructions, deriveRetrievalOutcome, verifyAnswerGrounding, type AnswerGroundingCheck } from './citationPrompt'
 import { enrichSources, type EnrichedSource } from '@/lib/rag/sources'
+import { resolveEffectiveAgentFileScope, type AgentFileScope } from '@/lib/rag/agentFileScope'
+import { decryptChunkText } from '@/lib/rag/chunkCrypto'
 import { makeScope, resolveConfigTemplates } from '@/lib/expression/engine'
 
 // Re-exported so the item executor (Lane H) can resolve templates with a
@@ -98,9 +100,8 @@ import { buildCredentialHeaders } from '@/lib/nodes/executors/http'
 import { executeCodeNode } from '@/lib/nodes/executors/code'
 import { executeSetNode } from '@/lib/nodes/executors/set'
 import { executeHttpNode } from '@/lib/nodes/executors/http'
-import { askTeammate } from './teamAsk'
 import { runWorkflow } from '@/lib/workflow/runWorkflow'
-import { checkAgentCallAllowed, noKeyFallbackForFailedStep, type AgentCallContext, type AskedAgent } from '@/lib/workflow/agentCall'
+import { answerDropsFacts, buildNeitherHasItText, checkAgentCallAllowed, isHandledChildWarning, isNoInformationAnswer, isPurePolicyQuestion, missingSourceSentences, noKeyFallbackForFailedStep, resolveAgentCallQuestion, shouldSkipAgentCall, type AgentCallContext, type AskedAgent } from '@/lib/workflow/agentCall'
 import { itemFromJson, itemFromText, itemsToText, type WorkflowItem } from '@/lib/nodes/items'
 import type { Agent } from '@/lib/mongo/agent'
 import type { WorkflowNode } from '@/lib/mongo/workflow'
@@ -120,6 +121,8 @@ export type NodeRunResult = {
    * status for every key tried, so the trace names what failed and what
    * answered. Last-4 only — never key material. */
   failures?: InferenceFailure[]
+  /** Surfaced notes: key failover, no-key fallback, empty-answer. */
+  warnings?: string[]
   /** Grounded sources, for RAG nodes. `documentId`/`documentName` are
    * filled by the inline rag_documents join in runRagNode (support
    * workflow, Lane A — see lane-a-notes.md; Lane B's
@@ -238,6 +241,31 @@ export type RunContext = {
   sources?: EnrichedSource[]
   classification?: SupportClassification
   suggestions?: string[]
+  /**
+   * The agent's file scope for this run (2026-12-16): only the files
+   * selected for THIS agent. Threaded by runWorkflow from the graph
+   * actually being run; the suggest node must never read beyond it.
+   */
+  documentScope?: AgentFileScope
+  /**
+   * Connected agents (2026-12-17): the answer an ask-another-agent
+   * step received in this run, with the exact question forwarded.
+   * The next answer step merges it into ONE complete final answer
+   * instead of refusing from its own retrieval outcome alone.
+   */
+  agentAnswer?: {
+    agentId: string
+    agentName: string
+    question: string
+    answer: string
+    /** True when the asked agent also had no information. */
+    noInformation: boolean
+    /** This agent's own draft/answer before asking, when it had one
+     *  worth merging (never a refusal or retrieved passages). */
+    ownDraft?: string
+    /** Documents the consulted agent retrieved — legitimate caller sources. */
+    sources?: EnrichedSource[]
+  }
 }
 
 /** One prior conversation turn, as sent by the caller on /api/execute. */
@@ -795,7 +823,20 @@ async function invokeLlm(args: {
     agentKey: args.agentKey,
     agentKeys: nodeKeys.length > 0 ? nodeKeys : undefined,
     deadKeys: args.deadKeys,
+    onlyAgentKeys: nodeKeys.length > 0,
   })
+  if (completion.ok && !completion.text.trim()) {
+    const message = `${agent?.name ?? 'The helper'} returned an empty answer.`
+    return {
+      state: args.prompt,
+      ok: false,
+      summary: message,
+      error: message,
+      provider: completion.provider,
+      model: completion.model,
+      failures: completion.failures,
+    }
+  }
   if (!completion.ok) {
     // Exhaustion lists every attempt tried (B-M4): provider + status +
     // the provider's own message, in walk order.
@@ -844,6 +885,7 @@ async function invokeLlm(args: {
     provider: completion.provider,
     model: completion.model,
     ...(priorFailures.length > 0 ? { failures: priorFailures } : {}),
+    ...(completion.warnings?.length ? { warnings: completion.warnings } : {}),
   }
 }
 
@@ -903,17 +945,44 @@ async function runSuggestNode(
   let sampleChunks: Array<Record<string, unknown>> = []
   try {
     const db = await getDb()
+    // File scope (2026-12-16, Zohaib's alkarm report): suggestions come
+    // ONLY from the files selected for THIS agent. The old query read
+    // every document the owner had, so one agent suggested questions
+    // from all the others' files. No selection = no suggestions.
+    // Whole library only on an explicit 'all' rag step. Deleted ids
+    // resolve to nothing — a deleted file suggests nothing.
+    const scope =
+      runContext?.documentScope ??
+      (await resolveEffectiveAgentFileScope(db, userId, agent as never))
+    if (scope.kind === 'selected' && scope.documentIds.length === 0) {
+      return {
+        state,
+        ok: true,
+        status: 'skipped',
+        summary: 'No files selected for this agent — no suggested questions.',
+      }
+    }
+    const { ObjectId } = await import('mongodb')
+    const docFilter: Record<string, unknown> = { userId }
+    if (scope.kind === 'selected') {
+      docFilter._id = {
+        $in: scope.documentIds.filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id)),
+      }
+    }
     documents = await db
       .collection('rag_documents')
-      .find({ userId })
+      .find(docFilter)
       .sort({ createdAt: -1 })
       .limit(20)
       .toArray()
-    sampleChunks = await db
-      .collection('rag_chunks')
-      .find({ userId })
-      .limit(12)
-      .toArray()
+    const liveIds = documents.map((doc) => String(doc._id))
+    sampleChunks = liveIds.length
+      ? await db
+          .collection('rag_chunks')
+          .find({ userId, documentId: { $in: liveIds } })
+          .limit(12)
+          .toArray()
+      : []
   } catch {
     documents = []
     sampleChunks = []
@@ -923,14 +992,22 @@ async function runSuggestNode(
       state,
       ok: true,
       status: 'skipped',
-      summary: 'No documents added yet — no suggested questions.',
+      summary: 'No files selected for this agent — no suggested questions.',
     }
   }
   const docList = documents
     .map((doc) => `- ${typeof doc.name === 'string' && doc.name.trim() ? doc.name.trim() : 'Untitled document'}`)
     .join('\n')
   const samples = sampleChunks
-    .map((chunk) => (typeof chunk.text === 'string' ? chunk.text.slice(0, 300) : ''))
+    .map((chunk) => {
+      // Chunk text is encrypted at rest — the old code fed ciphertext
+      // into the prompt and called it sample content (wrong claim).
+      try {
+        return decryptChunkText(typeof chunk.text === 'string' ? chunk.text : '').slice(0, 300)
+      } catch {
+        return ''
+      }
+    })
     .filter((text) => text.trim())
     .map((text) => `- ${text}`)
     .join('\n')
@@ -1029,7 +1106,33 @@ async function runClassifyNode(
     agentId: agent?._id ? String(agent._id) : null,
   })
   if (!result.ok) {
-    return { ...result, state: originalInput }
+    // Live connected-agent bug: the classifier's provider call failed, the
+    // state stayed the raw question, the Route condition tested it
+    // for "CATEGORY: …", got false, and the graph SKIPPED the file
+    // search entirely — the agent then refused ("I do not know the
+    // fabric and price") even though its document had the answer.
+    // A failed classifier must never skip retrieval: fall back to a
+    // keyword classification of the question itself, and when even
+    // that is unknown, search the documents (KB needed) rather than
+    // answer blind. The step summary says plainly what happened.
+    const fallback = parseClassifierOutput(originalInput, originalInput)
+    const classification: SupportClassification =
+      fallback.category === 'other/unknown'
+        ? { ...fallback, kbNeeded: true }
+        : fallback
+    if (runContext) runContext.classification = classification
+    return {
+      state: classifierStateText(classification),
+      ok: true,
+      summary:
+        `The classifier could not reach an AI provider, so the question was ` +
+        `classified by keywords as "${classification.category}" and the ` +
+        `documents will still be searched.`,
+      provider: result.provider,
+      model: result.model,
+      ...(result.failures ? { failures: result.failures } : {}),
+      classification,
+    }
   }
   const classification = parseClassifierOutput(result.state, originalInput)
   if (runContext) runContext.classification = classification
@@ -1060,12 +1163,17 @@ async function runRagNode(node: WorkflowNode, userId: string, query: string, top
     const resolved = await resolveKbDocumentIds(userId, kbScope.knowledgeBaseId, kbScope.version)
     kbDocumentIds = resolved.documentIds
   }
-  // Agent creation stores an explicit list on its RAG node, including an
-  // empty list when no files were selected. That list takes precedence over
-  // the broader legacy or knowledge-base scopes.
-  const configuredDocumentIds = Array.isArray(node.config?.documentIds)
-    ? node.config.documentIds.filter((id): id is string => typeof id === 'string')
+  // A NON-EMPTY list on the rag step is that step's explicit selection
+  // and takes precedence over the broader legacy/KB scopes. An empty
+  // list is generation's "nothing picked here" stamp, not a selection:
+  // treating it as one retrieved nothing even when the agent's real
+  // selection lived on the agent record / deployed snapshot (the run
+  // scope below). Empty falls through to KB/single/all/run-scope.
+  const configuredList = Array.isArray(node.config?.documentIds)
+    ? node.config.documentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
     : undefined
+  const configuredDocumentIds =
+    configuredList && configuredList.length > 0 ? configuredList : undefined
   // File scoping (2026-12-16): no explicit selection means NO files,
   // never the owner's whole library. Whole-library search happens only
   // when the user explicitly chose it (documentId/ragIndex 'all' or
@@ -1073,10 +1181,28 @@ async function runRagNode(node: WorkflowNode, userId: string, query: string, top
   const rawScope = configString(node.config ?? {}, 'documentId', 'ragIndex')
   const explicitAll =
     typeof rawScope === 'string' && ['all', 'default'].includes(rawScope.trim().toLowerCase())
-  const documentIds =
+  // The node's OWN scope, or undefined when the step itself picked
+  // nothing (empty/absent list, no KB, no single file) — undefined is
+  // not "whole library", it defers to the run scope below.
+  const nodeDocumentIds =
     configuredDocumentIds ??
     kbDocumentIds ??
-    (scope ? [scope] : explicitAll ? undefined : [])
+    (scope ? [scope] : undefined)
+  // Run-level agent file scope (2026-12-16): retrieval may never read
+  // beyond the files selected for THIS agent. Intersect the node's own
+  // scope with the run scope; a step with no own scope reads exactly
+  // the run scope (selection on the agent record / deployed snapshot);
+  // a detached test run (empty scope) reads nothing; an explicit-all
+  // node is narrowed to the agent's files when the run scope is a
+  // selection. No own scope, no run scope, no explicit-all = NO files,
+  // never the whole library.
+  const runScope = runContext?.documentScope
+  const documentIds =
+    runScope?.kind === 'selected'
+      ? (nodeDocumentIds ?? runScope.documentIds).filter((id) => runScope.documentIds.includes(id))
+      : runScope?.kind === 'all'
+        ? nodeDocumentIds
+        : nodeDocumentIds ?? (explicitAll ? undefined : [])
   // Support workflow (interface 10): when the state carries classifier
   // output, retrieve on its QUERY: line — not on the three lines as a
   // whole. Otherwise the state is used as-is, exactly as before.
@@ -1197,7 +1323,32 @@ async function runLlmNode(node: WorkflowNode, agent: Agent | null | undefined, i
   // classify roles never reach this function (dispatched above).
   const isAnswer = role === undefined || role === 'answer'
   let system = buildLlmSystem({ agent, nodeTask: configString(node.config ?? {}, 'systemPrompt'), greet })
-  if (isAnswer && runContext?.retrieval) {
+  // Connected agents (2026-12-17): when an ask-another-agent step in
+  // this run received an answer, THIS step writes the one complete
+  // final answer from it. The own-documents refusal instructions must
+  // not override a real answer from the connected agent — that was
+  // the "I don't have this information" bug even though the other
+  // agent had it. When the connected agent also had nothing, the
+  // final answer says so honestly for both, with no fabrication.
+  const agentAnswer = isAnswer ? runContext?.agentAnswer : undefined
+  if (agentAnswer && !agentAnswer.noInformation) {
+    // Retrieval/grounding instructions FIRST, merge instruction LAST
+    // (round 12): appending own-documents grounding after the merge
+    // instruction let "cite only your retrieved documents / refuse if
+    // not in them" override the consulted agent's facts live.
+    if (runContext?.retrieval?.status === 'grounded') {
+      const instructions = buildAnswerRetrievalInstructions(runContext.retrieval, runContext.sources ?? [])
+      if (instructions) system = `${system}\n\n${instructions}`
+    }
+    system = `${system}\n\nYou asked the connected agent ${agentAnswer.agentName}, and ${agentAnswer.agentName} answered from its own documents. That answer below is authoritative and available to you — your own documents not covering part of the question does NOT make it unavailable, and you must not say you do not have access to it. Write ONE complete final answer to the user's original question, in your own voice, using that answer${agentAnswer.ownDraft ? ' together with your own draft below (keep every fact from both)' : ''}. Do not present the connected agent's answer as a separate quoted block or a fragment — merge it into a single complete answer. Do not invent anything beyond what the connected agent provided${agentAnswer.ownDraft ? ' and your own draft' : ''}.`
+  } else if (agentAnswer && agentAnswer.noInformation && agentAnswer.ownDraft) {
+    // Always-ask enrichment where the connected agent had nothing: the
+    // own draft stands as the complete answer — never claim neither
+    // agent has it when this agent's own documents covered it.
+    system = `${system}\n\nYou also asked the connected agent ${agentAnswer.agentName}, but it does not have information about this. Write ONE complete final answer from your own draft below, in your own voice. Do not say you do not have this information, and do not invent anything beyond your own draft.`
+  } else if (agentAnswer && agentAnswer.noInformation) {
+    system = `${system}\n\nYou asked the connected agent ${agentAnswer.agentName} because your own documents did not cover this question, and ${agentAnswer.agentName} does not have this information either. Write ONE complete, honest final answer saying plainly that neither you nor the connected agent has information about this, and invite the user to share more detail or add a document that covers it. Do not invent an answer, and do not add a second refusal after it.`
+  } else if (isAnswer && runContext?.retrieval) {
     const instructions = buildAnswerRetrievalInstructions(runContext.retrieval, runContext.sources ?? [])
     if (instructions) system = `${system}\n\n${instructions}`
   }
@@ -1205,11 +1356,17 @@ async function runLlmNode(node: WorkflowNode, agent: Agent | null | undefined, i
   // without a RAG step) is labelled as a classification, not as
   // retrieved context — the three lines are routing data, not evidence.
   let prompt =
-    input && input !== originalInput
-      ? /^CATEGORY:/m.test(input)
-        ? `Original question: ${originalInput}\n\nClassification:\n${input}`
-        : `Original question: ${originalInput}\n\nRetrieved context:\n${input}`
-      : originalInput
+    agentAnswer
+      ? [
+          `Original question: ${originalInput}`,
+          ...(agentAnswer.ownDraft ? [`Your own draft answer (authoritative facts from your documents — keep them):\n${agentAnswer.ownDraft}`] : []),
+          `Authoritative answer from ${agentAnswer.agentName} (the connected agent you asked: "${agentAnswer.question}") — these facts ARE available to you, use them:\n${agentAnswer.answer}`,
+        ].join('\n\n')
+      : input && input !== originalInput
+        ? /^CATEGORY:/m.test(input)
+          ? `Original question: ${originalInput}\n\nClassification:\n${input}`
+          : `Original question: ${originalInput}\n\nRetrieved context:\n${input}`
+        : originalInput
   // D3: history threads into classifier + answer prompts. The classifier
   // builds its own prompt in runClassifyNode; here the answer node (or a
   // no-role LLM node) gets the block.
@@ -1217,7 +1374,7 @@ async function runLlmNode(node: WorkflowNode, agent: Agent | null | undefined, i
     const historyBlock = formatHistoryBlock(history)
     if (historyBlock) prompt = `${prompt}\n\n${historyBlock}`
   }
-  const result = await invokeLlm({
+  let result = await invokeLlm({
     node,
     agent,
     system,
@@ -1232,6 +1389,69 @@ async function runLlmNode(node: WorkflowNode, agent: Agent | null | undefined, i
   // A failed call keeps the input as the state, exactly as before —
   // invokeLlm's prompt-shaped state never leaks out of this node.
   if (!result.ok) return { ...result, state: input }
+  // Combine guard (live connected-agent bugs, rounds 11–12): the consulted
+  // agent answered with real facts, but this step still wrote a
+  // refusal ("I do not know…", then "I do not have access to that
+  // information") from its own documents. Refusal phrasing alone is
+  // brittle, so the guard is structural too: a final answer that is
+  // refusal-like OR drops the consulted facts is replaced with the
+  // complete answer built from the consulted facts plus a genuine
+  // own draft. Mirror rule: when the consulted agent had nothing, a
+  // final answer that drops the own-documents draft facts (live
+  // policy run lost "returns within 15 days") falls back to the draft.
+  if (agentAnswer && !agentAnswer.noInformation) {
+    const dropsConsult = answerDropsFacts(result.state, agentAnswer.answer)
+    const dropsOwn = agentAnswer.ownDraft
+      ? answerDropsFacts(result.state, agentAnswer.ownDraft)
+      : false
+    if (isNoInformationAnswer(result.state) || dropsConsult || dropsOwn) {
+      const parts: string[] = []
+      if (agentAnswer.ownDraft && !isNoInformationAnswer(agentAnswer.ownDraft)) {
+        parts.push(agentAnswer.ownDraft.trim())
+      }
+      if (!parts.some((part) => !answerDropsFacts(part, agentAnswer.answer))) {
+        parts.push(agentAnswer.answer.trim())
+      }
+      return {
+        ...result,
+        state: parts.join('\n\n'),
+        summary:
+          `The final step dropped facts despite ${agentAnswer.agentName} answering, ` +
+          `so the complete answer was built from the connected agent's answer` +
+          `${agentAnswer.ownDraft ? ' and the own-documents draft' : ''}.`,
+      }
+    }
+  }
+  if (
+    agentAnswer &&
+    agentAnswer.noInformation &&
+    agentAnswer.ownDraft &&
+    (isNoInformationAnswer(result.state) ||
+      answerDropsFacts(result.state, agentAnswer.ownDraft))
+  ) {
+    return {
+      ...result,
+      state: agentAnswer.ownDraft.trim(),
+      summary:
+        `The connected agent had no information and the final step dropped ` +
+        `the own-documents facts, so the own-documents answer was used complete.`,
+    }
+  }
+  // Multi-part completeness (round 13, universal): the draft/combine
+  // summarised away a whole sub-answer that retrieval DID return
+  // (live: returns window dropped, refund kept). Restore missing
+  // retrieved fact sentences that answer part of the question.
+  const multiPart = /\band\b|,|\?[^?]*\?/i.test(originalInput) || Boolean(agentAnswer)
+  if (isAnswer && multiPart && runContext?.retrieval?.status === 'grounded' && (runContext.sources ?? []).length > 0) {
+    const missing = missingSourceSentences(
+      result.state,
+      (runContext.sources ?? []).map((src) => src.text),
+      originalInput,
+    )
+    if (missing.length > 0 && !isNoInformationAnswer(result.state)) {
+      result = { ...result, state: `${result.state.trim()}\n\n${missing.join(' ')}` }
+    }
+  }
   // Post-answer grounding verification (R4): a grounded answer is
   // verified AFTER generation, not assumed from retrieval. When the
   // run retrieved grounded sources, every `Source: <name>` in the
@@ -1258,127 +1478,133 @@ async function runLlmNode(node: WorkflowNode, agent: Agent | null | undefined, i
 }
 
 /**
- * Ask-a-teammate node (Lane B). Config: { to, text, requiresResponse }.
- * `to` names the teammate by agent id, role, or name; `text` is the
- * question (the running state when unset). The reply becomes the state.
- * Honest failures, never a fake reply: unknown teammate, no run to
- * record the conversation in, or no provider answering all fail the node.
+ * Ask-another-agent step (connected agents, Zohaib spec 2026-12-17).
+ * One step type in the builder — "Ask another agent" — stored as
+ * `executeWorkflow` with config { workflowId, question?, alwaysAsk? }.
+ * The older `ask` spelling (config { to, text }) in saved graphs runs
+ * through this same handler: `to` resolves to one of the owner's own
+ * agents by id, name, or role, and that agent runs as a whole agent.
+ * There is no second team mechanism behind it.
+ *
+ * Behaviour: this agent tries its own documents first — when its file
+ * search already covered the question (grounded retrieval) the step
+ * is skipped honestly and its own answer stands, unless the step is
+ * set to always ask. Otherwise the connected agent is asked the
+ * user's real question (never this agent's refusal, passages, or
+ * classifier lines), runs its WHOLE graph on its own key chain and
+ * its own selected files only, and its answer becomes the state for
+ * the next step to merge into ONE complete final answer. When the
+ * connected agent also has no information and this agent's documents
+ * did not cover the question, the state is the honest
+ * neither-agent-has-it answer — never a refusal with a fragment
+ * appended, never fabricated.
  */
-async function runAskNode(
+async function runAskAnotherAgentNode(
   node: WorkflowNode,
   agent: Agent | null | undefined,
   userId: string,
   state: string,
   input: NodeRunInput,
 ): Promise<NodeRunResult> {
-  const to = configString(node.config ?? {}, 'to', 'toAgent', 'teammate')
-  const text = configString(node.config ?? {}, 'text', 'question') ?? state
-  const requiresResponse = node.config?.requiresResponse !== false
-  if (!to) {
+  const isLegacyAsk = (node.type as string) === 'ask'
+  const configuredId = configString(node.config ?? {}, 'workflowId')
+  const legacyRef = isLegacyAsk
+    ? configString(node.config ?? {}, 'to', 'toAgent', 'teammate')
+    : undefined
+  if (!configuredId && !legacyRef) {
+    const message = isLegacyAsk
+      ? 'Ask step needs an agent to ask (config "to": agent id, role, or name).'
+      : 'Ask another agent step needs an agent to ask — pick one of your agents in its settings (config "workflowId" is empty).'
+    return { state, ok: false, summary: message, error: message }
+  }
+  const alwaysAsk = node.config?.alwaysAsk === true
+  const retrievalStatus = input.runContext?.retrieval?.status
+  // Own documents already covered it: answer ourselves, do not call.
+  // The state (own passages or own drafted answer) passes through
+  // unchanged so the next step completes the answer from it.
+  const purePolicy =
+    retrievalStatus === 'grounded' &&
+    isPurePolicyQuestion(input.originalInput ?? state)
+  if (purePolicy || shouldSkipAgentCall({ retrievalStatus, alwaysAsk })) {
     return {
       state,
-      ok: false,
-      summary: 'Ask node needs a teammate to ask (config "to": agent id, role, or name).',
-      error: 'Ask node needs a teammate to ask (config "to": agent id, role, or name).',
-    }
-  }
-  const workflowRunId = input.workflowRunId
-  if (!workflowRunId) {
-    return {
-      state,
-      ok: false,
-      summary: 'Ask node needs a workflow run to record the conversation.',
-      error:
-        'Ask steps only run inside a workflow run (orchestrator or builder Run) — a bare graph run has nowhere to record the question and reply.',
-    }
-  }
-  try {
-    const result = await askTeammate({
-      userId,
-      workflowId: input.workflowId ?? workflowRunId,
-      workflowRunId,
-      fromAgent: agent ?? { _id: input.fromAgentId ?? 'system' },
-      toRef: to,
-      text,
-      requiresResponse,
-      conversation: input.conversation,
-      sharedContext: input.sharedContext,
-      // The run's key drives the teammate's reply too (M15): without it
-      // an ask step is env-only and fails on a stored-key-only run while
-      // the asking node's own LLM steps answer. The run's candidate list
-      // + dead-key set ride along too (B-M1/B-M5), so the teammate's
-      // reply fails over exactly like an LLM node.
-      agentKey: input.agentKey,
-      agentKeys: input.agentKeys,
-      deadKeys: input.deadKeys,
-    })
-    if (result.reply === null) {
-      return {
-        state,
-        ok: true,
-        summary: `Asked ${result.toAgent.name}; no reply requested.`,
-      }
-    }
-    return {
-      state: result.reply,
       ok: true,
-      summary: `${result.toAgent.name} replied via ${result.provider ?? 'provider'}.`,
-      provider: result.provider,
-      model: result.model,
+      status: 'skipped',
+      summary: purePolicy
+        ? 'This is a policy question your own documents cover, so the connected agent was not asked.'
+        : 'Own documents covered this question, so the connected agent was not asked.',
     }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Ask-a-teammate failed.'
-    return { state, ok: false, summary: message, error: message }
-  }
-}
-
-/**
- * Execute-another-agent node (Job 3, Phase 1, A1/A5/A6 — coordinator
- * interface I4). Config: { workflowId } — the agent id to run. B runs
- * its WHOLE graph via runWorkflow (not a single LLM turn), on B's own
- * key chain: no caller key is passed (D2), and B's answer becomes the
- * state. The step fails honestly — never a silent skip, never the
- * classifier's lines or the raw input served as an "answer" — when the
- * guard refuses the call, B is missing, B's run fails, or B has no
- * answer. The db handle comes from getDb(), the same source the RAG
- * and ask handlers in this file already use (verified in code).
- */
-async function runExecuteWorkflowNode(
-  node: WorkflowNode,
-  agent: Agent | null | undefined,
-  userId: string,
-  state: string,
-  input: NodeRunInput,
-): Promise<NodeRunResult> {
-  const workflowId = configString(node.config ?? {}, 'workflowId')
-  if (!workflowId) {
-    const message = 'Execute Workflow node needs a workflow to run (config "workflowId" is empty).'
-    return { state, ok: false, summary: message, error: message }
-  }
-  const callerAgentId = agent?._id ?? input.fromAgentId ?? ''
-  const depth = input.agentCall?.depth ?? 0
-  const allowed = checkAgentCallAllowed(callerAgentId, workflowId, depth)
-  if (!allowed.ok) {
-    return { state, ok: false, summary: allowed.error, error: allowed.error }
   }
   let db
   try {
     db = await getDb()
   } catch {
-    const message = `Could not ask agent ${workflowId}: the database could not be reached.`
+    const message = 'Could not ask the connected agent: the database could not be reached.'
     return { state, ok: false, summary: message, error: message }
   }
+  // Resolve the callee among the OWNER'S agents only. The picker
+  // already excludes the current agent; a hand-built graph naming
+  // another user's agent resolves to nothing and fails honestly.
+  let workflowId = configuredId ?? ''
+  if (!workflowId && legacyRef) {
+    const owned = await db
+      .collection('agents')
+      .find({ userId })
+      .toArray()
+      .catch(() => [])
+    const ref = legacyRef.trim().toLowerCase()
+    const match = (owned as Array<Record<string, unknown>>).find(
+      (row) =>
+        String(row._id) === legacyRef.trim() ||
+        (typeof row.name === 'string' && row.name.trim().toLowerCase() === ref) ||
+        (typeof row.role === 'string' && row.role.trim().toLowerCase() === ref),
+    )
+    if (!match) {
+      const message = `Could not ask "${legacyRef}": no agent with that name or role belongs to you.`
+      return { state, ok: false, summary: message, error: message }
+    }
+    workflowId = String(match._id)
+  }
+  const callerAgentId = agent?._id ? String(agent._id) : (input.fromAgentId ?? '')
+  const depth = input.agentCall?.depth ?? 0
+  const allowed = checkAgentCallAllowed(callerAgentId, workflowId, depth)
+  if (!allowed.ok) {
+    return { state, ok: false, summary: allowed.error, error: allowed.error }
+  }
+  const question = resolveAgentCallQuestion({
+    configuredQuestion: configString(node.config ?? {}, 'question', 'text'),
+    state,
+    originalInput: input.originalInput ?? state,
+    retrievalStatus,
+  })
+  if (!question.trim()) {
+    const message = 'Ask another agent step has no question to ask.'
+    return { state, ok: false, summary: message, error: message }
+  }
+  // This agent's own draft worth merging (always-ask enrichment):
+  // a real drafted answer, never a refusal, passages, or the question.
+  const ownDraft =
+    state.trim() &&
+    state.trim() !== question.trim() &&
+    !isNoInformationAnswer(state) &&
+    !/^\s*\[Chunk \d+\]/m.test(state) &&
+    !/^CATEGORY:/m.test(state)
+      ? state
+      : undefined
   let result
   try {
     result = await runWorkflow({
       db,
       userId,
       agentId: workflowId,
-      input: state,
-      // The child's parentRunId ALWAYS comes from the incoming
-      // agentCall (I4) — never invented here; runWorkflow sets it to
-      // its own run row id. No caller key is passed: B resolves its
-      // own chain (D2).
+      input: question,
+      // The child's parentRunId comes from the incoming agentCall —
+      // runWorkflow sets it to its own run row id before threading
+      // onward. No asker run key is passed: the asked agent resolves
+      // its own chain and reads only its own selected files. The one
+      // exception is an explicit caller BYOK key for this run
+      // (source 'caller'), which the user supplied for the whole run.
+      ...(input.agentKey?.source === 'caller' ? { agentKey: input.agentKey } : {}),
       agentCall: { depth: depth + 1, parentRunId: input.agentCall?.parentRunId },
     })
   } catch (error) {
@@ -1388,21 +1614,24 @@ async function runExecuteWorkflowNode(
   }
   const runId = result.runId ?? ''
   const askedAgent: AskedAgent | undefined = runId
-    ? { agentId: workflowId, agentName: result.agentName, runId }
+    ? { agentId: workflowId, agentName: result.agentName, runId, question }
     : undefined
+  const callerName = agent?.name?.trim() ? agent.name.trim() : undefined
+  const askedLabel = callerName
+    ? `${callerName} asked ${result.agentName}`
+    : `Asked ${result.agentName}`
   if (!result.ok) {
-    const reason = result.error ?? 'Sub-workflow run failed.'
+    const reason = result.error ?? 'The connected agent run failed.'
     const named = `${result.agentName} could not answer: ${reason}`
-    // Lane 5b (five-gaps Item 5, A3): a callee with no provider key
-    // returns the honest no-key text as this node's output instead of
-    // failing the caller run — the same helper the orchestrator path
-    // uses. Any other failure takes the failure branch unchanged.
+    // A callee with no provider key returns the honest no-key text as
+    // this step's output instead of failing the caller run.
     const fallback = noKeyFallbackForFailedStep({ error: named, askedAgent, calleeId: workflowId })
     if (fallback) {
       return {
         state: fallback,
         ok: true,
-        summary: fallback,
+        summary: `Warning: ${fallback}`,
+        warnings: [fallback],
         provider: result.provider,
         model: result.model,
         ...(askedAgent ? { askedAgent } : {}),
@@ -1418,18 +1647,80 @@ async function runExecuteWorkflowNode(
       ...(askedAgent ? { askedAgent } : {}),
     }
   }
-  const snippet = result.output.trim().slice(0, 200)
+  if (!result.output.trim()) {
+    const message = `${result.agentName} returned an empty answer.`
+    return {
+      state,
+      ok: false,
+      summary: message,
+      error: message,
+      provider: result.provider,
+      model: result.model,
+      ...(askedAgent ? { askedAgent } : {}),
+    }
+  }
+  const noInformation = isNoInformationAnswer(result.output)
+  const childSources = (result.sources ?? []) as EnrichedSource[]
+  if (input.runContext) {
+    input.runContext.agentAnswer = {
+      agentId: workflowId,
+      agentName: result.agentName,
+      question,
+      answer: result.output,
+      noInformation,
+      ...(ownDraft ? { ownDraft } : {}),
+      ...(childSources.length ? { sources: childSources } : {}),
+    }
+    // Consulted agent's retrieved documents ARE legitimate sources
+    // for the caller: merge into run sources so citation verification,
+    // the critic, and the sandbox Sources line include them.
+    if (childSources.length && !noInformation) {
+      const existing = input.runContext.sources ?? []
+      const seen = new Set(existing.map((src) => `${src.documentId ?? ''}:${src.text}`))
+      input.runContext.sources = [
+        ...existing,
+        ...childSources.filter((src) => !seen.has(`${src.documentId ?? ''}:${src.text}`)),
+      ]
+      if (input.runContext.retrieval?.status !== 'grounded') {
+        input.runContext.retrieval = deriveRetrievalOutcome(input.runContext.sources, true)
+      }
+    }
+  }
+  // Neither agent has it: one honest complete answer as the state.
+  // A downstream answer step rewrites it in the agent's voice from
+  // the merge instructions; with no downstream step this text IS the
+  // final answer. Only when this agent actually searched its own
+  // documents first — a direct ask with no own search keeps the
+  // asked agent's own honest wording.
+  const neitherHasIt =
+    noInformation && retrievalStatus !== undefined && retrievalStatus !== 'grounded'
+  const snippet = result.output.trim().slice(0, 160)
+  // Child-internal step failures (e.g. its catalog search returning
+  // nothing on a policy question) are the child's trace detail, not
+  // caller warnings, when the outcome is handled here — the caller
+  // either has its own draft or the honest neither answer. Dead-key
+  // warnings still propagate: the owner must see those.
+  const childWarnings = (result.warnings ?? []).filter(
+    (warning) =>
+      !(noInformation && (ownDraft || neitherHasIt)) ||
+      /key/i.test(warning),
+  )
   return {
-    state: result.output,
+    state: neitherHasIt
+      ? buildNeitherHasItText()
+      : noInformation && ownDraft
+        ? ownDraft
+        : result.output,
     ok: true,
-    summary: snippet
-      ? `Asked ${result.agentName}: ${snippet}`
-      : `Asked ${result.agentName} and received an answer.`,
+    summary: `${askedLabel}: "${question.slice(0, 160)}" — ${snippet}`,
     provider: result.provider,
     model: result.model,
+    ...(childWarnings.length ? { warnings: childWarnings } : {}),
     ...(askedAgent ? { askedAgent } : {}),
+    ...(childSources.length ? { sources: childSources } : {}),
   }
 }
+
 
 /**
  * Run one node. Never throws for a bad node type or a failed provider — it
@@ -1464,7 +1755,7 @@ export async function runWorkflowNode(input: NodeRunInput): Promise<NodeRunResul
   // src/lib/mongo/workflow.ts — but this pre-switch dispatch keeps the ask
   // node runnable wherever runWorkflowNode is called with a workflowRunId).
   if ((node.type as string) === 'ask') {
-    return runAskNode(node, agent, userId, state, input)
+    return runAskAnotherAgentNode(node, agent, userId, state, input)
   }
 
   // 'executeWorkflow' is dispatched before the switch like 'ask' (Job 3,
@@ -1474,7 +1765,7 @@ export async function runWorkflowNode(input: NodeRunInput): Promise<NodeRunResul
   // switch and its default-case "not supported" text are untouched, so
   // no other node type's error changes.
   if ((node.type as string) === 'executeWorkflow') {
-    return runExecuteWorkflowNode(node, agent, userId, state, input)
+    return runAskAnotherAgentNode(node, agent, userId, state, input)
   }
 
   switch (node.type) {

@@ -91,7 +91,13 @@ export function createEventStreamResponse(
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const send: StepEventHandler = (event) => {
-        controller.enqueue(encoder.encode(toSseChunk(event)))
+        // Client disconnected: enqueue throws. The run must continue
+        // and be recorded — a dropped stream is not a failed run.
+        try {
+          controller.enqueue(encoder.encode(toSseChunk(event)))
+        } catch {
+          /* stream closed by the client */
+        }
       }
       try {
         const done = await run(send)
@@ -111,7 +117,7 @@ export function createEventStreamResponse(
           result: { executed: false, error: 'Execution failed. Please try again.' },
         })
       } finally {
-        controller.close()
+        try { controller.close() } catch { /* already closed */ }
       }
     },
   })

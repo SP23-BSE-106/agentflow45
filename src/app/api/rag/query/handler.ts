@@ -1,17 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { generateEmbedding, getEmbeddingModelState, warmUpEmbeddingModel, embeddingModelNotReadyBody, EMBEDDING_MODEL_RETRY_AFTER_SECONDS } from '@/lib/rag/embeddings'
 import { searchChunks } from '@/lib/rag/vectorStore'
 import {
   filterGroundedHits,
+  hasUsableTopK,
   NO_RELEVANT_DOCUMENTS_MESSAGE,
-  parseTopK,
+  resolveTopK,
   SIMILARITY_THRESHOLD,
 } from '@/lib/rag/grounding'
+import { enrichSources } from '@/lib/rag/sources'
 import { MAX_QUESTION_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
-import { errorResponse } from '@/lib/api/errors'
+import { errorResponse, logError } from '@/lib/api/errors'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { getDb } from '@/lib/mongo/mongo'
 
 /**
  * POST /api/rag/query
@@ -36,16 +39,22 @@ export async function POST(req: NextRequest) {
     let payload
     try {
       payload = await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
     const userId = String(payload.sub)
 
-    const body = await req.json().catch(() => ({}))
+    const body = await req.json().catch(() => null)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ error: 'Request body must be a JSON object.' }, { status: 400 })
+    }
     const { query } = body
-    const topK = parseTopK(body.topK, 3)
+    // Explicit topK wins; absent/junk falls back to the saved workspace
+    // default, then 3 (same precedence as /api/execute and rag chat).
+    const requestedTopK = body.topK
 
-    if (!query || !query.trim()) {
+    if (typeof query !== 'string' || !query.trim()) {
       return NextResponse.json({ error: 'Query string is required' }, { status: 400 })
     }
     if (isTooLong(query, MAX_QUESTION_CHARS)) {
@@ -66,17 +75,32 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const dbForSettings = await getDb()
+    const workspaceSettings = hasUsableTopK(requestedTopK)
+      ? null
+      : await dbForSettings.collection('workspace_settings').findOne({ userId })
+    const topK = resolveTopK(requestedTopK, workspaceSettings?.defaults?.topK)
+
     const queryVector = await generateEmbedding(query)
     const { hits, engine } = await searchChunks({ userId, queryVector, topK })
     const grounded = filterGroundedHits(hits)
 
     if (hits.length === 0) {
+      // searchChunks already drops below-threshold hits, so an empty
+      // result conflates "no documents" with "documents exist, none
+      // matched". The old message always claimed the former. Ask the
+      // library which one is true.
+      const db = await getDb()
+      const docCount = await db.collection('rag_documents').countDocuments({ userId })
       return NextResponse.json({
         query,
         engine,
         results: [],
         similarityThreshold: SIMILARITY_THRESHOLD,
-        message: 'No documents uploaded in knowledge base yet.',
+        message:
+          docCount === 0
+            ? 'No documents uploaded in knowledge base yet.'
+            : NO_RELEVANT_DOCUMENTS_MESSAGE,
       })
     }
 
@@ -90,19 +114,24 @@ export async function POST(req: NextRequest) {
       })
     }
 
+    // Name each result's document (null when unknown, never invented)
+    // so multi-document results are attributable, not anonymous chunks.
+    const enriched = await enrichSources(grounded, userId)
     return NextResponse.json({
       query,
       engine,
       similarityThreshold: SIMILARITY_THRESHOLD,
-      results: grounded.map((hit) => ({
+      results: grounded.map((hit, i) => ({
         id: hit.id,
         documentId: hit.documentId,
+        documentName: enriched[i]?.documentName ?? null,
+        chunkIndex: hit.chunkIndex,
         text: hit.text,
         similarity: hit.similarity,
       })),
     })
   } catch (error) {
-    console.error('[RAG Query] Error:', error)
+    logError('[RAG Query] Error:', error)
     // Never echo the raw error (it can name server config, e.g. a down
     // database); errorResponse maps that to 503, the rest to a generic 500.
     return errorResponse(error, 'Vector query failed. Try again.')

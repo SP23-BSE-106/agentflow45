@@ -126,33 +126,60 @@ const MONGO_TIMEOUT_MS = 2_000
 
 async function mongoRateLimit(key: string, opts: RateLimitOptions) {
   const now = Date.now()
-  {
-    const db = await getDb()
-    await ensureRateLimitIndex(db)
-    const col = db.collection('rate_limits')
+  const db = await getDb()
+  await ensureRateLimitIndex(db)
+  const col = db.collection('rate_limits')
+  // Bounded loop: claim-or-increment until one atomic step lands. The
+  // old shape upserted `{count: 1}` when no live bucket was seen, so
+  // N concurrent first requests each reset the bucket to 1 and all
+  // passed — the cap did not exist under concurrency.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    // Conditional increment: only while below the cap. The match
+    // itself is the verdict — no count read-back to race against.
     const current = await col.findOneAndUpdate(
-      { key, resetAt: { $gt: new Date(now) } },
+      { key, resetAt: { $gt: new Date(now) }, count: { $lt: opts.max } },
       { $inc: { count: 1 } },
       { returnDocument: 'after' },
     )
     if (current) {
       const count = Number(current.count) || 0
-      const resetAt = new Date(current.resetAt as Date).getTime()
-      if (count > opts.max) {
-        return { ok: false as const, remaining: 0, retryAfterMs: Math.max(0, resetAt - now) }
-      }
       return { ok: true as const, remaining: Math.max(0, opts.max - count) }
     }
-    // No live bucket: start a fresh one (upsert handles a concurrent creator).
-    try {
-      await col.updateOne(
-        { key },
-        { $set: { count: 1, resetAt: new Date(now + opts.windowMs) } },
-        { upsert: true },
-      )
-    } catch {
-      // A concurrent request created the bucket first; the next call sees it.
+    // No increment landed: either the live bucket is full (refuse
+    // with its real reset time) or there is no live bucket (create).
+    const live = await col.findOne({ key, resetAt: { $gt: new Date(now) } })
+    if (live) {
+      const resetAt = new Date(live.resetAt as Date).getTime()
+      return { ok: false as const, remaining: 0, retryAfterMs: Math.max(0, resetAt - now) }
     }
-    return { ok: true as const, remaining: opts.max - 1 }
+    // No live bucket. Exactly one racer may start the new window:
+    // either insert a fresh bucket (unique key index) or flip an
+    // expired bucket conditional on it still being expired.
+    const resetAt = new Date(now + opts.windowMs)
+    const flipped = await col.findOneAndUpdate(
+      { key, resetAt: { $lte: new Date(now) } },
+      { $set: { count: 1, resetAt } },
+      { returnDocument: 'after' },
+    )
+    if (flipped) {
+      return { ok: true as const, remaining: opts.max - 1 }
+    }
+    // A pre-existing bucket in the old shape (random _id) is flipped or
+    // incremented above, never duplicated: only insert when no bucket
+    // for this key exists at all. The deterministic _id makes the
+    // insert itself the atomic claim — one racer wins, the rest get a
+    // duplicate-key error and loop to increment the winner's bucket.
+    const existing = await col.findOne({ key })
+    if (existing) continue
+    try {
+      await col.insertOne({ _id: key as never, key, count: 1, resetAt })
+      return { ok: true as const, remaining: opts.max - 1 }
+    } catch (err) {
+      if ((err as { code?: number })?.code !== 11000) throw err
+      // Another request created the bucket first; loop and increment it.
+    }
   }
+  // Contended beyond retries: fail closed for this request rather
+  // than wave it through uncounted.
+  return { ok: false as const, remaining: 0, retryAfterMs: 1_000 }
 }

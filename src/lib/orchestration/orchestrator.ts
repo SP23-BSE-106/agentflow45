@@ -2,15 +2,12 @@
  * Multi-agent orchestrator engine (implementation plan Phase 5 + Phase 6).
  *
  * Responsible for executing a workflow graph as a set of cooperating agents.
- * Supports three modes:
+ * Supports two modes:
  *   - sequential: nodes execute one after another in topological order.
  *   - parallel: independent branches run concurrently with bounded
  *     concurrency; aggregator nodes wait for all their dependencies.
- *   - supervisor: a supervisor agent generates a structured execution plan
- *     from a natural-language request, then executes it.
- *   - team: the agents named by the workflow's nodes work the job
- *     together, talking to each other in a turn-taking conversation loop
- *     (see teamLoop.ts).
+ * Connected agents are a step inside one agent's graph (Ask another
+ * agent), executed by the node runner — not a run mode here.
  *
  * Modules it composes:
  *   - taskManager         — task lifecycle (pending → running → completed/failed)
@@ -18,7 +15,6 @@
  *   - contextManager      — shared run context (intermediate results, decisions)
  *   - dependencyResolver  — topological order + cycle detection
  *   - scheduler           — bounded-concurrency parallel execution
- *   - supervisor          — plan generation, validation, execution
  */
 
 import { getDb } from '@/lib/mongo/mongo'
@@ -27,21 +23,14 @@ import { getExecutionBudget } from '@/lib/permissions'
 
 import { completeTask, createTask, failTask, updateTaskStatus } from './taskManager'
 import { createMessage } from './messageBus'
-import { getSharedContext, getTeamTurnContext, updateSharedContext } from './contextManager'
+import { getSharedContext, updateSharedContext } from './contextManager'
 import { topologicalSort } from './dependencyResolver'
 import { scheduleParallel, type SchedulerConfig } from './scheduler'
-import {
-  executeSupervisorPlan,
-  generateSupervisorPlan,
-  listAvailableAgents,
-  validateSupervisorPlan,
-} from './supervisor'
 import {
   decideRecovery,
   DEFAULT_RETRY_POLICY,
   evaluateAndReviseOutput,
   findCriticAgent,
-  retryTaskWithFeedback,
 } from './evaluator'
 import { chooseBranchEdge } from '@/lib/workflow/branching'
 import {
@@ -51,14 +40,14 @@ import {
 import { resolveNodeAgents, referencedAgentIds } from './resolveNodes'
 import { resolveRunAgentKey, resolveRunAgentKeys } from './resolveTeammate'
 import type { AgentKey } from '@/lib/llm'
-import { runTeamConversation } from './teamLoop'
-import { runAgentChat } from './agentChat'
-import type { TeamAgent } from './teamTypes'
-import { runWorkflowNode } from '@/lib/workflow/nodeRunner'
+import { isAgentPaused } from '@/lib/agents/paused'
+import { runWorkflowNode, type RunContext } from '@/lib/workflow/nodeRunner'
+import { NO_DOCUMENTS_MESSAGE, NO_RELEVANT_DOCUMENTS_MESSAGE } from '@/lib/rag/grounding'
 import { noKeyFallbackForFailedStep } from '@/lib/workflow/agentCall'
 import { recordCheckpoint } from '@/lib/execution/checkpoints'
 import { toStoredSteps, type StepLike, type StoredStep } from '@/lib/mongo/workflowRun'
-import { parseTopK } from '@/lib/rag/grounding'
+import { parseTopK, resolveTopK } from '@/lib/rag/grounding'
+import { resolveEffectiveAgentFileScope, type AgentFileScope } from '@/lib/rag/agentFileScope'
 // Renamed on import: this file also has a local `skippedNodeIds` Set (the
 // sequential loop's prune list). The function computes the same set from
 // recorded Condition outcomes; the parallel branch uses it.
@@ -74,12 +63,15 @@ import type { Agent } from '@/lib/mongo/agent'
 import type { AgentTask } from '@/lib/mongo/agentTasks'
 import type { WorkflowGraph, WorkflowNode } from '@/lib/mongo/workflow'
 
+/** Route-safe run budget: runs execute inside a 60s route limit. */
+const ROUTE_SAFE_BUDGET_MS = 50_000
+
 /**
  * Default scheduler configuration for parallel runs.
  */
 const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
   maxConcurrentTasks: 5,
-  maxRunDurationMs: 300_000, // 5 minutes
+  maxRunDurationMs: ROUTE_SAFE_BUDGET_MS, // clamped under the 60s route cap
   maxMessagesPerRun: 500,
 }
 
@@ -128,13 +120,19 @@ function nodeResultToStep(
   result: NodeExecutionResult,
 ): StepLike {
   const skipped =
-    result.skipped === true || result.error === 'skipped' || result.error === 'dependency_failed'
+    result.skipped === true ||
+    result.error === 'skipped' ||
+    result.error === 'dependency_failed' ||
+    result.error === 'cancelled'
   const step: StepLike = {
     nodeId: node.id,
     name: node.name,
     type: node.type,
     status: skipped ? 'skipped' : result.ok ? 'ok' : 'failed',
-    summary: skipped
+    ...(result.askedAgent ? { askedAgent: result.askedAgent } : {}),
+    summary: result.summary && result.ok && result.askedAgent
+      ? result.summary
+      : skipped
       ? result.error === 'dependency_failed'
         ? 'Skipped: a dependency failed or was skipped.'
         : 'Skipped: the condition branch was not taken.'
@@ -187,82 +185,6 @@ async function refreshRetriedNodeStep(args: {
 }
 
 /**
- * Chat mode (Job 3, Phase 2 — Lane E, additive branch): a live chat
- * between two whole agents, with no workflow graph. The orchestrator
- * owns no graph, nodes, or tasks here — `runAgentChat` owns the run
- * row, the loop, and the steps; this branch only maps its result onto
- * the orchestration result shape (same mapping as the team branch:
- * completed → 1 task completed, anything else → 1 task failed, and the
- * precise chat status rides inside `output`). The execution event is
- * best-effort: the run row is already finalised by `runAgentChat`, so
- * a failed event write must never turn a finished chat into a 500.
- */
-async function executeAgentChat(args: {
-  db: Awaited<ReturnType<typeof getDb>>
-  userId: string
-  agentId: string
-  secondAgentId?: string
-  input: string
-  topK?: number
-  maxExchanges?: number
-  timeBudgetMs?: number
-}): Promise<OrchestrationResult> {
-  if (!args.secondAgentId || args.secondAgentId === args.agentId) {
-    throw new Error('A chat needs exactly two different agents.')
-  }
-  const result = await runAgentChat({
-    userId: args.userId,
-    agentIds: [args.agentId, args.secondAgentId],
-    task: args.input,
-    ...(args.maxExchanges !== undefined ? { maxExchanges: args.maxExchanges } : {}),
-    ...(args.timeBudgetMs !== undefined ? { timeBudgetMs: args.timeBudgetMs } : {}),
-    ...(args.topK !== undefined ? { topK: args.topK } : {}),
-  })
-  const status =
-    result.status === 'completed'
-      ? 'completed'
-      : result.status === 'cancelled'
-        ? 'cancelled'
-        : 'failed'
-  const tasksCompleted = status === 'completed' ? 1 : 0
-  const tasksFailed = status === 'completed' ? 0 : 1
-  await args.db
-    .collection('execution_events')
-    .insertOne({
-      userId: args.userId,
-      workflowRunId: result.runId,
-      type: status === 'completed' ? 'run.completed' : 'run.failed',
-      payload: {
-        tasksCompleted,
-        tasksFailed,
-        messagesCreated: result.messagesCreated,
-        durationMs: result.durationMs,
-        mode: 'chat',
-      },
-      createdAt: new Date(),
-    })
-    .catch(() => undefined)
-  return {
-    runId: result.runId,
-    status,
-    output: {
-      text: result.finalText,
-      transcript: result.transcript,
-      ...(result.status === 'completed'
-        ? {}
-        : { error: result.note ?? 'Chat did not complete.', status: result.status }),
-    },
-    tasksCompleted,
-    tasksFailed,
-    messagesCreated: result.messagesCreated,
-    durationMs: result.durationMs,
-    // Merge R5: surface the engine's real LLM-call count so the UI
-    // counter (C7) shows a measured number, not the "at least N" floor.
-    llmCalls: result.llmCalls,
-  }
-}
-
-/**
  * Execute one workflow run.
  *
  * Steps:
@@ -275,27 +197,10 @@ async function executeAgentChat(args: {
  *   6. Return the orchestration result.
  */
 export async function orchestrate(request: OrchestrationRequest): Promise<OrchestrationResult> {
-  const { agentId, input, userId, mode, existingRunId, conversational } = request
+  const { agentId, input, userId, mode, existingRunId } = request
   const startedAt = Date.now()
 
   const db = await getDb()
-
-  // ── Chat mode (Job 3, Phase 2): no workflow graph exists for a chat —
-  // the two agents ARE the work — so this branch runs before the graph
-  // load below and returns early. Everything else in `orchestrate`
-  // (sequential / parallel / supervisor / team) is untouched.
-  if (mode === 'chat') {
-    return executeAgentChat({
-      db,
-      userId,
-      agentId,
-      secondAgentId: request.secondAgentId,
-      input,
-      topK: request.topK,
-      maxExchanges: request.maxExchanges,
-      timeBudgetMs: request.timeBudgetMs,
-    })
-  }
 
   // ── 1. Load agent and workflow ───────────────────────────────────────
   const agent = (await db.collection('agents').findOne({
@@ -303,7 +208,13 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
     userId,
   })) as unknown as Agent
   if (!agent) {
-    throw new Error('Agent not found')
+    throw Object.assign(new Error('Agent not found'), { status: 404 })
+  }
+  if (isAgentPaused(agent)) {
+    throw Object.assign(
+      new Error(`${agent.name} is paused and cannot run.`),
+      { status: 403 },
+    )
   }
 
   // A resumed run keeps its own stored graph; a fresh run uses the agent's.
@@ -313,18 +224,44 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
       _id: new ObjectId(existingRunId),
       userId,
     })) as unknown as Record<string, unknown> | null
-    if (!existingRun) throw new Error('Run not found')
+    if (!existingRun) throw Object.assign(new Error('Run not found'), { status: 404 })
   }
 
+  // Deployed snapshot wins for a published agent — the same rule
+  // runWorkflow applies — never the unpublished draft. A resumed run
+  // keeps its own stored graph.
+  const deployedGraph =
+    agent.status === 'active' &&
+    Array.isArray(agent.deployedWorkflow?.nodes) &&
+    agent.deployedWorkflow.nodes.length > 0
+      ? (agent.deployedWorkflow as WorkflowGraph)
+      : null
   const graph: WorkflowGraph | null =
-    (existingRun?.workflow as WorkflowGraph | null) ?? agent.workflow ?? null
+    (existingRun?.workflow as WorkflowGraph | null) ?? deployedGraph ?? agent.workflow ?? null
   if (!graph || !graph.nodes || graph.nodes.length === 0) {
-    throw new Error('Agent has no executable workflow graph')
+    throw Object.assign(new Error('Agent has no executable workflow graph'), {
+      status: 400,
+    })
   }
-  const budget = await getExecutionBudget(userId)
+  const rawBudget = await getExecutionBudget(userId)
+  // Synchronous route cap is 60s: clamp the effective budget to 50s so
+  // the run ends honestly instead of being killed mid-flight.
+  const budget = {
+    ...rawBudget,
+    maxRunDurationMs: Math.min(rawBudget.maxRunDurationMs, ROUTE_SAFE_BUDGET_MS),
+  }
+  const runWarnings: string[] = []
+  if (rawBudget.maxRunDurationMs > ROUTE_SAFE_BUDGET_MS) {
+    runWarnings.push(
+      `Time budget clamped to ${ROUTE_SAFE_BUDGET_MS / 1000}s: runs execute inside a 60s route limit, so a longer budget cannot be honoured.`,
+    )
+  }
   if (graph.nodes.length > budget.maxTasksPerRun) {
-    throw new Error(
-      `Workflow exceeds the maximum of ${budget.maxTasksPerRun} tasks per run`,
+    throw Object.assign(
+      new Error(
+        `Workflow exceeds the maximum of ${budget.maxTasksPerRun} tasks per run`,
+      ),
+      { status: 400 },
     )
   }
 
@@ -332,10 +269,10 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
   // saved workspace default, else 3 — parseTopK clamps to 1..50, the same
   // rule rag/query, /api/execute and the RAG node all use. The old
   // hardcoded topK: 3 in runNodeExecution ignored the saved setting, so
-  // "Run helpers together" retrieved 3 while Execute retrieved up to 50.
+  // orchestrated runs retrieved 3 while Execute retrieved up to 50.
   // Resumed runs re-enter through orchestrate(), so they resolve the same way.
   const workspaceSettings = await db.collection('workspace_settings').findOne({ userId })
-  const effectiveTopK = parseTopK(request.topK ?? workspaceSettings?.defaults?.topK, 3)
+  const effectiveTopK = resolveTopK(request.topK, workspaceSettings?.defaults?.topK)
 
   // ── Find a critic / fact-checker agent for quality evaluation (Phase 9) ──
   // Query by role instead of loading the whole collection: the critic is the
@@ -345,18 +282,20 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
   // default critic (the evaluator's own system prompt, no agent row
   // needed). A run with no critic agent must never look as if it passed
   // criticism by skipping evaluation silently.
-  const critic = await findCriticAgent(userId)
+  const critic = await findCriticAgent(userId, agentId)
 
   // B-M1/B-M5: ONE candidate list + ONE dead-key set for the whole
-  // orchestrated run, shared across every turn (team loop, supervisor
+  // orchestrated run, shared across every step (sequential
   // plan + turns, critic, retries, node executions). The orchestrator
   // has no caller/BYOK key (known gap — /api/orchestrate accepts none),
   // so the list starts from the run's first stored/agent key. A
   // resolution failure here is not fatal: the per-node paths resolve
   // their own list and the env chain still runs.
-  const runAgentKeys = await resolveRunAgentKeys(undefined, userId).catch(() => [])
+  // Every helper resolves its own chain at its turn (its agent's key
+  // first, then the owner's other saved keys — Round 10 failover).
+  // Only the dead-key set is shared across the run.
   const runDeadKeys = new Set<string>()
-  const runKeys = { agentKeys: runAgentKeys, deadKeys: runDeadKeys }
+  const runKeys = { deadKeys: runDeadKeys }
 
   // ── 2. Create the workflow run (or reuse the resumed one) ────────────
   const now = new Date()
@@ -389,29 +328,63 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
   // execute, stored on the run row at finalise (and at pause/fail
   // exits). Same StoredStep shape/bounds/scrubbing as Lane A.
   const runSteps: StepLike[] = []
-  const runSecrets = runAgentKeys.map((k) => k.key)
+  const runSecrets: string[] = []
 
   // ── 3. Resolve nodes to agents and validate graph ────────────────────
   // resolveNodes loads every agent a node config names and checks ownership;
   // a reference to an agent that does not exist or is not yours fails the
   // run honestly instead of silently running it as the owner agent.
+  const failRunRow = async (error: unknown): Promise<void> => {
+    const message = error instanceof Error ? error.message : String(error)
+    await db
+      .collection('workflow_runs')
+      .updateOne(
+        // A cancel that landed first stands — never overwrite it.
+        { _id: runResult.insertedId, userId, status: { $ne: 'cancelled' } },
+        {
+          $set: {
+            status: 'failed',
+            steps: runSteps.length ? toStoredSteps(runSteps, runSecrets) : [],
+            output: { error: message },
+            error: message,
+            finishedAt: new Date(),
+            durationMs: Date.now() - startedAt,
+          },
+        },
+      )
+      .catch(() => undefined)
+  }
   let resolved: ResolvedNode[]
   try {
     resolved = await resolveNodes(db, userId, graph.nodes, agent)
+    // Paused helpers refuse by name in every mode — not only the lead.
+    for (const { node, agent: nodeAgent } of resolved) {
+      if (
+        nodeAgent &&
+        isAgentPaused(nodeAgent) &&
+        ['llm', 'ask', 'executeWorkflow', 'rag'].includes(node.type)
+      ) {
+        throw Object.assign(
+          new Error(
+            `${nodeAgent.name} is paused and cannot run the "${node.name}" step. Start it again before running this agent.`,
+          ),
+          { status: 403 },
+        )
+      }
+    }
   } catch (error) {
-    await db
-      .collection('workflow_runs')
-      .updateOne({ _id: runResult.insertedId, userId }, { $set: { status: 'failed', steps: [] } })
+    await failRunRow(error)
     throw error
   }
   let orderedIds: string[]
   try {
     orderedIds = topologicalSort(graph.nodes, graph.edges || [])
   } catch (error) {
-    await db
-      .collection('workflow_runs')
-      .updateOne({ _id: runResult.insertedId, userId }, { $set: { status: 'failed', steps: [] } })
-    throw error
+    await failRunRow(error)
+    throw Object.assign(
+      error instanceof Error ? error : new Error(String(error)),
+      { status: 400 },
+    )
   }
 
   // ── 4. Shared context for this run ──────────────────────────────────
@@ -439,10 +412,11 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
   // Nodes pruned by a Condition branch that was not taken. They are never
   // executed and never counted as failures.
   const skippedNodeIds = new Set<string>()
-  // Expected completions: the graph size, except supervisor mode counts plan
-  // tasks (not graph nodes) and skipped branch nodes do not count at all.
+  // Expected completions: the graph size; skipped branch nodes do not
+  // count at all.
   let expectedCompletions = orderedIds.length
 
+  try {
   if (mode === 'parallel') {
     const result = await executeParallel(
       userId,
@@ -472,98 +446,22 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
     messagesCreated = result.messagesCreated
     finalOutput = result.finalOutput
     runSteps.push(...result.steps)
+    if (result.warnings?.length) runWarnings.push(...result.warnings)
     expectedCompletions = orderedIds.length - skippedBranchNodeIds(graph.nodes, graph.edges || [], conditionOutcomes).size
-  } else if (mode === 'supervisor') {
-    const supervisorResult = await executeSupervisorMode(
-      userId,
-      runId,
-      agent,
-      input,
-      () =>
-        db.collection('agent_messages').countDocuments({ userId, workflowRunId: runId }),
-      isCancelled,
-      conversational,
-      runKeys,
-    )
-    tasksCompleted = supervisorResult.completed
-    tasksFailed = supervisorResult.failed
-    messagesCreated = supervisorResult.messagesCreated
-    finalOutput = supervisorResult.finalOutput
-    runSteps.push(...supervisorResult.steps)
-    expectedCompletions = supervisorResult.total
-  } else if (mode === 'team') {
-    // Team mode (multi-agent conversation loop, Lane A): the agents named
-    // by the workflow's nodes work the job together, talking to each
-    // other. The owner agent leads; every other distinct node agent joins.
-    // (Merge note: Lane A's hunk compared `(mode as string) === 'team'`
-    // because 'team' was not yet in the types; the merge added 'team' to
-    // OrchestrationMode + the zod enum, so the direct comparison applies.)
-    const team: TeamAgent[] = []
-    const seenTeamIds = new Set<string>()
-    const addToTeam = (candidate: Agent | null) => {
-      if (!candidate) return
-      const id = String(candidate._id)
-      if (seenTeamIds.has(id)) return
-      seenTeamIds.add(id)
-      team.push({
-        id,
-        name: candidate.name,
-        role: candidate.role,
-        systemPrompt: candidate.systemPrompt,
-        model: candidate.model,
-        maxTokenBudget: candidate.maxTokenBudget,
-      })
-    }
-    addToTeam(agent)
-    for (const resolvedNode of resolved) addToTeam(resolvedNode.agent)
-    const teamResult = await runTeamConversation(
-      {
-        userId,
-        workflowId: runId,
-        workflowRunId: runId,
-        task: input,
-        team,
-        timeBudgetMs: budget.maxRunDurationMs,
-        agentKeys: runAgentKeys,
-        deadKeys: runDeadKeys,
-      },
-      { isCancelled },
-    )
-    tasksCompleted = teamResult.status === 'completed' ? 1 : 0
-    tasksFailed = teamResult.status === 'completed' ? 0 : 1
-    messagesCreated = teamResult.messagesCreated
-    // Run-step-summary (Lane C): one step per agent turn, in transcript
-    // order. A turn has no per-turn timing, so durationMs is 0 (the
-    // mapper's "unknown" value) rather than an invented number.
-    runSteps.push(
-      ...teamResult.transcript.map((entry, i) => ({
-        nodeId: entry.messageId ?? `team-turn-${i + 1}`,
-        name: entry.fromName,
-        type: 'team',
-        status: 'ok' as const,
-        summary: entry.text,
-        durationMs: 0,
-      })),
-    )
-    finalOutput =
-      teamResult.status === 'completed'
-        ? { text: teamResult.finalText, transcript: teamResult.transcript }
-        : {
-            error: teamResult.note ?? 'Team run did not complete.',
-            status: teamResult.status,
-            text: teamResult.finalText,
-            transcript: teamResult.transcript,
-          }
-    expectedCompletions = 1
   } else {
     // Sequential mode (Phase 6) with evaluation + recovery (Phase 9 + 10).
+    const sequentialRunContext: RunContext = {}
     for (const nodeId of orderedIds) {
       if (await isCancelled()) {
-        finalOutput = { error: 'Workflow cancelled' }
+        finalOutput = { error: 'Run cancelled. Steps that already finished keep their results; no further steps ran.' }
         break
       }
       if (Date.now() - startedAt >= budget.maxRunDurationMs) {
-        finalOutput = { error: 'Execution duration budget exceeded' }
+        finalOutput = {
+          error:
+            `This run took too long and was stopped at the ${Math.round(budget.maxRunDurationMs / 1000)}-second limit for one run, before every step finished. ` +
+            'Split the agent into smaller agents, or reduce the number of steps, then run it again. The work from the finished steps is saved on this run.',
+        }
         break
       }
       const currentMessageCount = await db.collection('agent_messages').countDocuments({
@@ -571,7 +469,11 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
         workflowRunId: runId,
       })
       if (currentMessageCount >= budget.maxMessagesPerRun) {
-        finalOutput = { error: 'Execution message budget exceeded' }
+        finalOutput = {
+          error:
+            `This run was stopped after ${budget.maxMessagesPerRun} messages between its agents, before every step finished. ` +
+            'Split the agent into smaller agents, or reduce the number of steps, then run it again. The work from the finished steps is saved on this run.',
+        }
         break
       }
       const resolvedNode = resolved.find((r) => r.node.id === nodeId)
@@ -586,13 +488,28 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
       }
 
       // ── Skip already-completed tasks (resume after a pause) ──
-      const existingTask = await db
-        .collection('agent_tasks')
-        .find({ userId, workflowRunId: runId, title: resolvedNode.node.name })
-        .sort({ createdAt: -1 })
-        .limit(1)
-        .toArray()
-        .then((rows) => rows[0])
+      // Resume keys on nodeId (stored on new task rows); title is only
+      // a fallback for rows created before nodeId existed, and only
+      // when exactly one node carries that title.
+      const existingTask = await (async () => {
+        const byNode = await db
+          .collection('agent_tasks')
+          .find({ userId, workflowRunId: runId, nodeId })
+          .sort({ createdAt: -1 })
+          .limit(1)
+          .toArray()
+          .then((rows) => rows[0])
+        if (byNode) return byNode
+        const sameTitle = graph.nodes.filter((n) => n.name === resolvedNode.node.name)
+        if (sameTitle.length !== 1) return undefined
+        return db
+          .collection('agent_tasks')
+          .find({ userId, workflowRunId: runId, title: resolvedNode.node.name })
+          .sort({ createdAt: -1 })
+          .limit(1)
+          .toArray()
+          .then((rows) => rows[0])
+      })()
 
       if (existingTask && existingTask.status === 'completed') {
         previousResults[nodeId] = existingTask.output
@@ -682,6 +599,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
           userId,
           workflowRunId: runId,
           agentId: resolvedNode.agent?._id ?? 'system',
+          nodeId,
           title: resolvedNode.node.name,
           description: resolvedNode.node.description || '',
           input: previousResults,
@@ -767,8 +685,26 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
         previousResults,
         sharedContext,
         effectiveTopK,
-        resolved.map((r) => String(r.agent?._id ?? '')),
         runKeys,
+        {
+          runContext: sequentialRunContext,
+          downstreamAsksAgent: (() => {
+            const seen = new Set<string>()
+            const walk = (graph.edges || [])
+              .filter((e) => e.source === nodeId)
+              .map((e) => e.target)
+            while (walk.length > 0) {
+              const id = walk.shift()!
+              if (seen.has(id)) continue
+              seen.add(id)
+              const target = graph.nodes.find((n) => n.id === id)
+              if (!target) continue
+              if (target.type === 'executeWorkflow' || target.type === 'ask') return true
+              for (const e of graph.edges || []) if (e.source === id) walk.push(e.target)
+            }
+            return false
+          })(),
+        },
       )
       await recordCheckpoint({
         runId,
@@ -782,7 +718,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
       })
 
       previousResults[nodeId] = nodeResult.output
-      messagesCreated += nodeResult.messages?.length ?? 0
+      messagesCreated += nodeResult.messagesCreated ?? nodeResult.messages?.length ?? 0
 
       // Run-step-summary (Lane C): one step per executed node. The object
       // is mutated below when a critic revision or a recovery retry
@@ -790,6 +726,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
       // finally produced.
       const runStep: StepLike = nodeResultToStep(resolvedNode.node, nodeResult)
       runSteps.push(runStep)
+      if (nodeResult.warnings?.length) runWarnings.push(...nodeResult.warnings)
 
       if (nodeResult.ok) {
         // ── Critic evaluation (Phase 9, R1) ─────────────────────────
@@ -835,7 +772,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
             ...(retrievedSources.length > 0 ? { sources: retrievedSources } : {}),
             agent: resolvedNode.agent,
             previousResults,
-            keyOptions: { agentKeys: runAgentKeys, deadKeys: runDeadKeys },
+            keyOptions: { deadKeys: runDeadKeys },
             onEvaluated: () => {
               messagesCreated += 1
             },
@@ -848,6 +785,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
             },
           })
 
+          if (review.warnings?.length) runWarnings.push(...review.warnings)
           if (!review.accepted) {
             // A revision attempt itself failed: count it and report
             // its error (the exhausted-cycles case below overwrites
@@ -968,17 +906,20 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
             }
           }
 
-          const retryResult = await retryTaskWithFeedback(
+          const retryResult = await reexecuteNodeForRecovery({
             taskId,
             userId,
             runId,
-            fallbackAgent,
-            [lastError],
-            input,
+            resolvedNode: { node: resolvedNode.node, agent: fallbackAgent },
+            originalInput: input,
             previousResults,
-            retryPolicy.backoffMs,
-            { agentKeys: runAgentKeys, deadKeys: runDeadKeys },
-          )
+            sharedContext,
+            topK: effectiveTopK,
+            runKeys,
+            backoffMs: retryPolicy.backoffMs,
+            feedback: lastError,
+          })
+          if (retryResult.warnings?.length) runWarnings.push(...retryResult.warnings)
 
           if (!retryResult.ok) {
             lastError = retryResult.error ?? 'Unknown error'
@@ -1008,7 +949,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
               originalInput: input,
               agent: resolvedNode.agent,
               previousResults,
-              keyOptions: { agentKeys: runAgentKeys, deadKeys: runDeadKeys },
+              keyOptions: { deadKeys: runDeadKeys },
               onEvaluated: () => {
                 messagesCreated += 1
               },
@@ -1075,19 +1016,49 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
     // against the expected completions (mirrors the parallel branch's
     // adjustment above, which uses skippedBranchNodeIds()).
     expectedCompletions = orderedIds.length - tasksSkipped
+    // Final output is the OUTPUT node's result when one ran — not
+    // whatever the last node in order happened to produce.
+    const outputNode = [...resolved].reverse().find((r) => r.node.type === 'output')
+    if (
+      outputNode &&
+      tasksFailed === 0 &&
+      previousResults[outputNode.node.id] !== undefined
+    ) {
+      finalOutput = previousResults[outputNode.node.id]
+    }
+    // Trigger -> output echo is not an answer: a graph with no
+    // content-producing step cannot complete by echoing the input.
+    const hasContentStep = resolved.some((r) =>
+      ['llm', 'ask', 'executeWorkflow', 'rag', 'api', 'http', 'httpRequest', 'code', 'set'].includes(
+        r.node.type,
+      ),
+    )
+    if (!hasContentStep && tasksFailed === 0) {
+      tasksFailed += 1
+      finalOutput = {
+        error:
+          'This workflow has no helper step that produces an answer (only trigger/output), so there is nothing to run together.',
+      }
+      runWarnings.push(
+        'No content-producing step ran; the input was not echoed back as an answer.',
+      )
+    }
+  }
+  } catch (error) {
+    // A throw after the run row exists must finalise it failed with
+    // the plain cause — never leave it 'running' forever.
+    await failRunRow(error)
+    throw error
   }
 
   // ── 6. Finalise the run ─────────────────────────────────────────────
-  // The expected count depends on the mode: supervisor runs count plan
-  // tasks, not graph nodes (comparing plan completions against graph nodes
-  // reported a fully successful supervisor plan as failed), and nodes
-  // skipped by a condition branch do not count in any mode.
+  // Nodes skipped by a condition branch do not count as completions.
   //
   // Run-step-summary (Lane C): pruned branch nodes never executed, so
   // they have no execution result — but sequential mode knows exactly
   // which they are (skippedNodeIds), so they are recorded as 'skipped'
-  // steps in graph order. Parallel/supervisor already record their
-  // skipped steps inside their own collectors, so this is sequential-only.
+  // steps in graph order. Parallel already records its
+  // skipped steps inside its own collector, so this is sequential-only.
   if (mode === 'sequential') {
     for (const nodeId of orderedIds) {
       if (!skippedNodeIds.has(nodeId)) continue
@@ -1123,10 +1094,14 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
     storedSteps = []
   }
 
-  await db
+  const finalWrite = await db
     .collection('workflow_runs')
     .updateOne(
-      { _id: runResult.insertedId, userId },
+      // Conditional: a cancel landing between the isCancelled check
+      // above and this write must not be overwritten by 'completed'.
+      status === 'cancelled'
+        ? { _id: runResult.insertedId, userId }
+        : { _id: runResult.insertedId, userId, status: { $ne: 'cancelled' } },
       {
         $set: {
           status,
@@ -1134,26 +1109,30 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
           finishedAt: new Date(),
           durationMs,
           steps: storedSteps,
+          ...(runWarnings.length ? { warnings: runWarnings } : {}),
         },
       },
     )
+  const cancelWonRace = status !== 'cancelled' && finalWrite.modifiedCount === 0
+  const finalStatus = cancelWonRace ? 'cancelled' : status
 
   await db.collection('execution_events').insertOne({
     userId,
     workflowRunId: runId,
-    type: status === 'completed' ? 'run.completed' : 'run.failed',
+    type: finalStatus === 'completed' ? 'run.completed' : 'run.failed',
     payload: { tasksCompleted, tasksFailed, messagesCreated, durationMs, mode },
     createdAt: new Date(),
   })
 
   return {
     runId,
-    status,
+    status: finalStatus,
     output: finalOutput,
     tasksCompleted,
     tasksFailed,
     messagesCreated,
     durationMs,
+    ...(runWarnings.length ? { warnings: runWarnings } : {}),
   }
 }
 
@@ -1166,8 +1145,8 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
  * reused, remaining tasks run again. Sequential resume reuses task rows by
  * title; parallel resume (AF-013/014) reuses the task rows `executeParallel`
  * created up front, so a resumed parallel run creates no duplicate tasks
- * and re-fires no completed step. Supervisor and team runs have no
- * per-node checkpoint to resume from, so they still refuse with a clear
+ * and re-fires no completed step. Runs from removed modes have no
+ * per-node checkpoint to resume from, so they refuse with a clear
  * message instead of re-running.
  */
 export async function resumeRun(request: {
@@ -1180,22 +1159,28 @@ export async function resumeRun(request: {
     _id: new ObjectId(runId),
     userId,
   })
-  if (!run) throw new Error('Run not found')
+  if (!run) throw Object.assign(new Error('Run not found'), { status: 404 })
+  if (run.status === 'running') {
+    throw Object.assign(
+      new Error('Cannot resume a run that is still running. Wait for it to finish or cancel it first.'),
+      { status: 409 },
+    )
+  }
   if (run.status === 'completed' || run.status === 'cancelled') {
-    throw new Error(`Cannot resume a run in '${run.status}' state`)
+    throw Object.assign(new Error(`Cannot resume a run in '${run.status}' state`), {
+      status: 409,
+    })
   }
 
   const mode = run.mode || 'sequential'
   if (mode !== 'sequential' && mode !== 'parallel') {
     // AF-003: kept as an explicit refusal, not a silent re-run — a
-    // supervisor/team run has no per-node checkpoint to resume from,
-    // and re-entering it would duplicate tasks and re-fire side
-    // effects. Parallel resume was added by AF-013/014 (executeParallel
-    // reuses its up-front task rows); supervisor and team stay blocked,
-    // A failed one must be started fresh instead.
+    // historical run from a removed mode has no per-node checkpoint to
+    // resume from, and re-entering it would duplicate tasks and re-fire
+    // side effects. It must be started fresh instead.
     throw new Error(
       'Cannot resume: only sequential and parallel runs can be resumed from a checkpoint. ' +
-        'Start a new run instead — supervisor and team runs cannot resume mid-run.',
+        'Start a new run instead — runs from removed modes cannot resume mid-run.',
     )
   }
   const input =
@@ -1270,7 +1255,24 @@ export async function reexecuteFailedTask(args: {
 
   const graph = run.workflow as WorkflowGraph | null
   const nodes = Array.isArray(graph?.nodes) ? graph.nodes : []
-  const node = nodes.find((n) => n.name === task.title)
+  const taskNodeId = (task as { nodeId?: unknown }).nodeId
+  const titleMatches = nodes.filter((n) => n.name === task.title)
+  const node =
+    typeof taskNodeId === 'string'
+      ? nodes.find((n) => n.id === taskNodeId)
+      : titleMatches.length === 1
+        ? titleMatches[0]
+        : undefined
+  if (!node && typeof taskNodeId !== 'string' && titleMatches.length > 1) {
+    const message = `Cannot re-execute: ${titleMatches.length} nodes are named "${task.title}" and this task does not record which one it was. Start a new run instead.`
+    await failTask(taskId, userId, runId, message)
+    const reloaded = (await db.collection('agent_tasks').findOne({
+      _id: new ObjectId(taskId),
+      userId,
+      workflowRunId: runId,
+    })) as unknown as AgentTask | null
+    return { task: reloaded, ok: false, error: message }
+  }
   if (!node) {
     const message = `The workflow no longer contains a node named "${task.title}"`
     await failTask(taskId, userId, runId, message)
@@ -1282,13 +1284,30 @@ export async function reexecuteFailedTask(args: {
     return { task: reloaded, ok: false, error: message }
   }
 
+  // The agent that ran the task (task.agentId), else the node's
+  // configured agent, else the run's lead agent — never silently the
+  // lead when the task belonged to a helper.
   let agent: Agent | null = null
-  if (run.agentId && ObjectId.isValid(String(run.agentId))) {
-    // No userApiKey projection here: re-executing a failed task must run
-    // it on the same key the first attempt used (M15).
+  const agentCandidates = [
+    typeof task.agentId === 'string' ? task.agentId : '',
+    typeof node.config?.agentId === 'string' ? node.config.agentId : '',
+    run.agentId ? String(run.agentId) : '',
+  ].filter((id) => id && id !== 'system' && ObjectId.isValid(id))
+  for (const candidateId of agentCandidates) {
     agent = (await db.collection('agents').findOne(
-      { _id: new ObjectId(String(run.agentId)), userId },
+      { _id: new ObjectId(candidateId), userId },
     )) as unknown as Agent | null
+    if (agent) break
+  }
+  if (agent && isAgentPaused(agent)) {
+    const message = `${agent.name} is paused and cannot re-run this task.`
+    await failTask(taskId, userId, runId, message)
+    const reloaded = (await db.collection('agent_tasks').findOne({
+      _id: new ObjectId(taskId),
+      userId,
+      workflowRunId: runId,
+    })) as unknown as AgentTask | null
+    return { task: reloaded, ok: false, error: message }
   }
 
   const previousResults: Record<string, unknown> =
@@ -1342,7 +1361,7 @@ export async function reexecuteFailedTask(args: {
 
   if (!result.ok) {
     await db.collection('workflow_runs').updateOne(
-      { _id: new ObjectId(runId), userId },
+      { _id: new ObjectId(runId), userId, status: { $ne: 'cancelled' } },
       { $set: { status: 'failed', finishedAt: new Date(), updatedAt: new Date() } },
     )
     // Run-step-summary (Lane C): the retried node's stored step now says
@@ -1372,9 +1391,14 @@ export async function reexecuteFailedTask(args: {
     .collection('agent_tasks')
     .find({ userId, workflowRunId: runId })
     .toArray()) as unknown as AgentTask[]
-  if (allTasks.length > 0 && allTasks.every((t) => t.status === 'completed')) {
+  const expectedTaskCount = nodes.length
+  if (
+    allTasks.length > 0 &&
+    allTasks.length >= expectedTaskCount &&
+    allTasks.every((t) => t.status === 'completed')
+  ) {
     await db.collection('workflow_runs').updateOne(
-      { _id: new ObjectId(runId), userId },
+      { _id: new ObjectId(runId), userId, status: { $ne: 'cancelled' } },
       {
         $set: {
           status: 'completed',
@@ -1449,7 +1473,9 @@ async function executeParallel(
   finalOutput: unknown
   /** One stored step per node, in graph order (Lane C). */
   steps: StepLike[]
+  warnings?: string[]
 }> {
+  const parallelWarnings: string[] = []
   // ── 5a. Create all tasks up front (in topological order so dependencies
   //      already exist when we wire dependsOnTaskIds) ──────────────────
   const taskIdByNodeId = new Map<string, string>()
@@ -1467,7 +1493,13 @@ async function executeParallel(
       .sort({ createdAt: -1 })
       .toArray()) as unknown as AgentTask[]
     for (const row of priorRows) {
-      const node = resolved.find((r) => r.node.name === row.title)
+      const rowNodeId = (row as { nodeId?: unknown }).nodeId
+      const node =
+        typeof rowNodeId === 'string'
+          ? resolved.find((r) => r.node.id === rowNodeId)
+          : resolved.filter((r) => r.node.name === row.title).length === 1
+            ? resolved.find((r) => r.node.name === row.title)
+            : undefined
       if (!node) continue
       if (!reusedTasks.has(node.node.id)) reusedTasks.set(node.node.id, row)
     }
@@ -1510,6 +1542,7 @@ async function executeParallel(
       userId,
       workflowRunId,
       agentId: agent?._id ?? 'system',
+      nodeId: node.id,
       title: node.name,
       description: node.description || '',
       input: {},
@@ -1614,8 +1647,7 @@ async function executeParallel(
           upstream,
           sharedContext,
           topK,
-          resolved.map((r) => String(r.agent?._id ?? '')),
-          runKeys,
+            runKeys,
         )
         if (result.ok) {
           previousResults[node.id] = result.output
@@ -1640,7 +1672,8 @@ async function executeParallel(
         let finalResult = result
         const isContentNode =
           node.type === 'llm' || node.type === 'ask' || node.type === 'executeWorkflow'
-        const keyOptions = { agentKeys: runKeys?.agentKeys, deadKeys: runKeys?.deadKeys }
+        const keyOptions = { deadKeys: runKeys?.deadKeys }
+        if (result.warnings?.length) parallelWarnings.push(...result.warnings)
         // The shared evaluate → revise → re-evaluate loop, with the
         // same callbacks as the sequential loop (previous results /
         // shared context carry revisions; each evaluation and each
@@ -1754,17 +1787,20 @@ async function executeParallel(
               }
             }
 
-            const retryResult = await retryTaskWithFeedback(
+            const retryResult = await reexecuteNodeForRecovery({
               taskId,
               userId,
-              workflowRunId,
-              fallbackAgent,
-              [lastError],
+              runId: workflowRunId,
+              resolvedNode: { node, agent: fallbackAgent },
               originalInput,
               previousResults,
-              retryPolicy.backoffMs,
-              keyOptions,
-            )
+              sharedContext,
+              topK,
+              runKeys,
+              backoffMs: retryPolicy.backoffMs,
+              feedback: lastError,
+            })
+            if (retryResult.warnings?.length) parallelWarnings.push(...retryResult.warnings)
 
             if (!retryResult.ok) {
               lastError = retryResult.error ?? 'Unknown error'
@@ -1777,6 +1813,7 @@ async function executeParallel(
                 : String(retryResult.output)
             if (isContentNode && retriedText.trim() !== '') {
               const review = await reviewOutput(retryResult.output)
+              if (review.warnings?.length) parallelWarnings.push(...review.warnings)
               if (!review.accepted) {
                 lastError = review.error
                 lastReason = undefined
@@ -1822,6 +1859,7 @@ async function executeParallel(
               : String(finalResult.output)
           if (outputText.trim() !== '') {
             const review = await reviewOutput(finalResult.output)
+            if (review.warnings?.length) parallelWarnings.push(...review.warnings)
             if (!review.accepted) {
               finalResult = {
                 nodeId: node.id,
@@ -1874,7 +1912,7 @@ async function executeParallel(
     const result = schedule.results.get(taskId)
     if (!result) continue
 
-    messagesCreated += result.messages?.length ?? 0
+    messagesCreated += result.messagesCreated ?? result.messages?.length ?? 0
     previousResults[node.id] = result.output
 
     if (result.ok) {
@@ -1910,6 +1948,15 @@ async function executeParallel(
   // in result.messages — add them here, as the sequential loop does.
   messagesCreated += criticMessagesCreated
 
+  const outputNode = [...resolved].reverse().find((r) => r.node.type === 'output')
+  if (outputNode) {
+    const outTaskId = taskIdByNodeId.get(outputNode.node.id)!
+    const outResult = schedule.results.get(outTaskId)
+    if (outResult?.ok && outResult.output !== undefined) {
+      finalOutput = outResult.output
+    }
+  }
+
   return {
     completed: schedule.completed,
     // Cancelled tasks did not run, so they are not failures: the caller
@@ -1944,121 +1991,67 @@ async function executeParallel(
       }
       return []
     }),
+    ...(parallelWarnings.length ? { warnings: parallelWarnings } : {}),
   }
 }
 
 /**
- * Supervisor mode: generate a plan from the natural-language request,
- * validate it, then execute the tasks via the bounded-concurrency scheduler.
+ * Failure recovery re-executes the NODE itself (bounded by the retry
+ * policy at the call site) — it never invents output with a generic
+ * LLM call and marks it as the helper's. Side-effecting nodes
+ * (integration/http/api/code/ask/executeWorkflow) are never blindly
+ * re-run: their failure stands honestly.
  */
-async function executeSupervisorMode(
-  userId: string,
-  workflowRunId: string,
-  agent: Agent,
-  input: string,
-  getMessageCount: () => Promise<number>,
-  isCancelled: () => Promise<boolean>,
-  conversational?: boolean,
-  /** ONE candidate list + dead-key set for the run (B-M1/B-M5). */
-  runKeys?: { agentKeys?: AgentKey[]; deadKeys?: Set<string> },
-): Promise<{
-  completed: number
-  failed: number
-  messagesCreated: number
-  finalOutput: unknown
-  /** Plan task count — the expected-completion denominator for this mode. */
-  total: number
-  /** Plan step + one step per plan task, in plan order (Lane C). */
-  steps: StepLike[]
-}> {
-  // ── List available agents for plan selection ───────────────────────
-  const agentSummaries = await listAvailableAgents(userId)
-
-  // ── Generate the plan ──────────────────────────────────────────────
-  const planStartedAt = Date.now()
-  const plan = await generateSupervisorPlan(userId, input, agentSummaries, {
-    conversational,
-    agentKeys: runKeys?.agentKeys,
-    deadKeys: runKeys?.deadKeys,
-  })
-
-  // ── Validate the plan ──────────────────────────────────────────────
-  const validation = validateSupervisorPlan(plan, agentSummaries)
-  if (!validation.valid) {
-    throw new Error(`Supervisor plan invalid: ${validation.errors.join('; ')}`)
+async function reexecuteNodeForRecovery(args: {
+  taskId: string
+  userId: string
+  runId: string
+  resolvedNode: ResolvedNode
+  originalInput: string
+  previousResults: Record<string, unknown>
+  sharedContext: AgentExecutionContext['sharedContext']
+  topK: number
+  runKeys?: { agentKeys?: AgentKey[]; deadKeys?: Set<string> }
+  backoffMs: number
+  feedback: string
+}): Promise<{ ok: boolean; output?: unknown; error?: string; warnings?: string[] }> {
+  const { node, agent } = args.resolvedNode
+  if (!['llm', 'rag'].includes(node.type)) {
+    return {
+      ok: false,
+      error: `The "${node.name}" step (${node.type}) was not retried automatically: re-running it could repeat side effects. Original failure: ${args.feedback}`,
+    }
   }
-
-  // ── Load full agent documents (needed for execution) ───────────────
+  if (args.backoffMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, args.backoffMs))
+  }
   const db = await getDb()
-  const agents = await db
-    .collection('agents')
-    .find({ userId })
-    .toArray() as unknown as Agent[]
-
-  // ── Execute the plan ───────────────────────────────────────────────
-  const result = await executeSupervisorPlan(
-    userId,
-    workflowRunId,
-    plan,
-    agents,
-    { originalInput: input, getMessageCount, isCancelled, conversational, agentKeys: runKeys?.agentKeys, deadKeys: runKeys?.deadKeys },
-  )
-
-  // ── Persist the plan and objective to shared context ───────────────
-  await updateSharedContext(userId, workflowRunId, {
-    variables: {
-      supervisorObjective: plan.objective,
-      supervisorCompletionCriteria: plan.completionCriteria,
-    },
-  })
-
-  // Run-step-summary (Lane C): the plan tasks run inside
-  // executeSupervisorPlan (supervisor.ts — outside this lane's file
-  // set), which returns counts only, so the per-task step data is read
-  // back from the agent_tasks rows it created (title = description
-  // slice, status/output/error/timing). A plan step records the plan
-  // generation itself. A task row that never completed (scheduler
-  // cancel) is 'skipped', never 'failed'.
-  const steps: StepLike[] = [
-    {
-      nodeId: 'supervisor-plan',
-      name: 'Supervisor plan',
-      type: 'supervisor',
-      status: 'ok',
-      summary: plan.objective,
-      durationMs: Date.now() - planStartedAt,
-    },
-  ]
-  const taskRows = (await db
+  await db
     .collection('agent_tasks')
-    .find({ userId, workflowRunId })
-    .sort({ createdAt: 1 })
-    .toArray()) as unknown as Array<Record<string, unknown>>
-  const usedRows = new Set<number>()
-  for (const planTask of plan.tasks) {
-    const title = planTask.description.slice(0, 120)
-    const rowIdx = taskRows.findIndex((row, i) => !usedRows.has(i) && row.title === title)
-    const row = rowIdx >= 0 ? taskRows[rowIdx] : null
-    if (rowIdx >= 0) usedRows.add(rowIdx)
-    const taskStatus = typeof row?.status === 'string' ? row.status : ''
-    const status: StoredStep['status'] =
-      taskStatus === 'completed' ? 'ok' : taskStatus === 'failed' ? 'failed' : 'skipped'
-    const errorText = typeof row?.error === 'string' ? row.error : ''
-    steps.push({
-      nodeId: planTask.temporaryId,
-      name: planTask.description,
-      type: 'supervisor_task',
-      status,
-      summary:
-        status === 'failed'
-          ? stepSummaryText(errorText)
-          : stepSummaryText(row?.output ?? ''),
-      durationMs: row ? taskRowDurationMs(row) : 0,
-      ...(status === 'failed' && errorText ? { error: errorText } : {}),
-    })
-  }
-
-  return { ...result, total: plan.tasks.length, steps }
+    .updateOne(
+      { _id: new ObjectId(args.taskId), userId: args.userId, workflowRunId: args.runId },
+      { $inc: { retryCount: 1 }, $set: { status: 'retrying', updatedAt: new Date() } },
+    )
+    .catch(() => undefined)
+  // A transient failure (503/429) marks the key dead for the run; the
+  // bounded retry must get to try that key again or it can never save
+  // the node. Clearing is safe: retries are capped by the caller.
+  args.runKeys?.deadKeys?.clear()
+  const result = await runNodeExecution(
+    args.taskId,
+    args.userId,
+    args.runId,
+    args.resolvedNode,
+    args.originalInput,
+    args.previousResults,
+    args.sharedContext,
+    args.topK,
+    args.runKeys,
+  )
+  void agent
+  return result.ok
+    ? { ok: true, output: result.output, warnings: result.warnings }
+    : { ok: false, error: result.error ?? 'Retry failed', warnings: result.warnings }
 }
 
 /**
@@ -2081,14 +2074,15 @@ async function executeTaskBodyWithId(
   previousResults: Record<string, unknown>,
   sharedContext: AgentExecutionContext['sharedContext'],
   topK: number,
-  teamAgentIds: Array<string | undefined | null> = [],
   /** ONE candidate list + dead-key set for the run (B-M1/B-M5). */
   runKeys?: { agentKeys?: AgentKey[]; deadKeys?: Set<string> },
+  extra?: { runContext?: RunContext; downstreamAsksAgent?: boolean },
 ): Promise<{ taskId: string; result: NodeExecutionResult }> {
   const task = await createTask({
     userId,
     workflowRunId,
     agentId: agent?._id ?? 'system',
+    nodeId: node.id,
     title: node.name,
     description: node.description || '',
     input: previousResults,
@@ -2106,8 +2100,8 @@ async function executeTaskBodyWithId(
     previousResults,
     sharedContext,
     topK,
-    teamAgentIds,
     runKeys,
+    extra,
   )
 
   return { taskId, result }
@@ -2136,11 +2130,11 @@ async function runNodeExecution(
   previousResults: Record<string, unknown>,
   sharedContext: AgentExecutionContext['sharedContext'],
   topK: number,
-  teamAgentIds: Array<string | undefined | null> = [],
   /** ONE candidate list + dead-key set for the run (B-M1/B-M5). When
    * absent (resume/retry entries) the list is resolved here per node
    * and the dead set is fresh per node. */
   runKeys?: { agentKeys?: AgentKey[]; deadKeys?: Set<string> },
+  extra?: { runContext?: RunContext; downstreamAsksAgent?: boolean },
 ): Promise<NodeExecutionResult> {
   await updateTaskStatus(taskId, userId, workflowRunId, {
     status: 'running',
@@ -2196,18 +2190,13 @@ async function runNodeExecution(
   }
 
   try {
-    // Team runs only: fetch the blackboard (whole conversation + shared
-    // context) for this agent's turn. Single-agent runs are a no-op
-    // inside getTeamTurnContext (no DB read, empty text), so their
-    // prompts stay byte-identical.
-    const teamContext = await getTeamTurnContext(userId, workflowRunId, teamAgentIds)
     const latestResult = (): string => {
       const values = Object.values(previousResults).filter((v) => v !== undefined && v !== null)
       return values.length > 0 ? String(values[values.length - 1]) : originalInput
     }
     const input =
       node.type === 'llm'
-        ? buildUserPrompt({ originalInput, previousResults, sharedContext, node, blackboardText: teamContext.blackboardText })
+        ? buildUserPrompt({ originalInput, previousResults, sharedContext, node })
         : node.type === 'rag'
           ? originalInput
           : node.type === 'trigger'
@@ -2223,16 +2212,54 @@ async function runNodeExecution(
     // B-M1/B-M5: the node's own key stays first; the run's candidate
     // list follows behind it, de-duplicated, and the run's dead-key set
     // is shared — a key that 401'd on an earlier node is skipped here.
-    const agentKey = await resolveRunAgentKey(agent, userId)
-    const runList =
-      runKeys?.agentKeys ??
-      (await resolveRunAgentKeys(agent, userId).catch(() => []))
-    const keyId = (key: AgentKey): string =>
-      `${key.provider.trim().toLowerCase()}:${key.key.slice(-4)}`
-    const agentKeys = agentKey
-      ? [agentKey, ...runList.filter((key) => keyId(key) !== keyId(agentKey))]
-      : runList
-    const nodeResult = await runWorkflowNode({
+    if (agent && isAgentPaused(agent) && ['llm', 'ask', 'executeWorkflow', 'rag'].includes(node.type)) {
+      const error = `${agent.name} is paused and cannot run the "${node.name}" step.`
+      await failTask(taskId, userId, workflowRunId, error)
+      return {
+        nodeId: node.id,
+        ok: false,
+        error,
+        durationMs: Date.now() - start,
+        provider: null,
+        model: null,
+        messagesCreated: 0,
+      }
+    }
+    // This node's agent keys first, then the owner's other saved
+    // Settings keys (Round 10 failover, named in warnings).
+    const agentKeys = await resolveRunAgentKeys(agent, userId).catch(() => [])
+    const agentKey = agentKeys[0]
+    // Per-helper file scope (Lane C): an orchestrated rag/suggest node
+    // reads ONLY the files selected for the agent that node is
+    // assigned to. Without this the node config alone decided, so a
+    // step assigned to helper B whose config named helper A's file
+    // (stale copy, hostile graph) read A's file, and an 'all' config
+    // read the whole library. The dispatcher intersects node scope
+    // with this run scope; a node with no agent gets no files.
+    // Resolved fresh per node, so a file deleted mid-run drops out.
+    let documentScope: AgentFileScope = { kind: 'selected', documentIds: [] }
+    if (agent && (node.type === 'rag' || node.type === 'llm')) {
+      try {
+        const db = await getDb()
+        // Reload fresh: the resolved-node agent snapshot can predate
+        // a file being removed/deleted mid-run.
+        const fresh =
+          (await db
+            .collection('agents')
+            .findOne({ _id: agent._id as never, userId })
+            .catch(() => null)) ?? agent
+        documentScope = await resolveEffectiveAgentFileScope(db, userId, fresh as never)
+      } catch {
+        documentScope = { kind: 'selected', documentIds: [] }
+      }
+    }
+    // Connected agents: one shared run context across the sequential
+    // walk (retrieval outcome + asked-agent answer), with this node's
+    // own file scope refreshed per node. The ask step's child run
+    // links back to this run.
+    const runContext: RunContext = extra?.runContext ?? {}
+    runContext.documentScope = documentScope
+    const rawNodeResult = await runWorkflowNode({
       node,
       agent,
       userId,
@@ -2242,10 +2269,30 @@ async function runNodeExecution(
       agentKey,
       agentKeys,
       deadKeys: runKeys?.deadKeys ?? new Set<string>(),
-      // The orchestrator owns this run id — pass it so an 'ask' node can
-      // record its question + reply instead of failing honestly.
       workflowRunId,
+      runContext,
+      agentCall: { depth: 0, parentRunId: workflowRunId },
+      fromAgentId: agent?._id ? String(agent._id) : undefined,
     })
+    // A file search that found nothing in this agent's documents
+    // passes the question through when an ask-another-agent step is
+    // downstream — that step exists for exactly this case.
+    const nodeResult =
+      !rawNodeResult.ok &&
+      node.type === 'rag' &&
+      extra?.downstreamAsksAgent &&
+      (rawNodeResult.error === NO_RELEVANT_DOCUMENTS_MESSAGE ||
+        rawNodeResult.error === NO_DOCUMENTS_MESSAGE)
+        ? {
+            ...rawNodeResult,
+            ok: true,
+            status: 'skipped' as const,
+            state: originalInput,
+            summary:
+              'Own documents did not cover this question — asking the connected agent.',
+            error: undefined,
+          }
+        : rawNodeResult
 
     // Lane 5 (five-gaps Item 5): an ask-agent node whose callee has no
     // provider key returns the honest no-key text as this node's output
@@ -2293,10 +2340,35 @@ async function runNodeExecution(
         durationMs: Date.now() - start,
         provider: null,
         model: null,
+        messagesCreated: 1,
+        ...(nodeResult.warnings?.length ? { warnings: nodeResult.warnings } : {}),
       }
     }
 
     const output = noKeyFallback ?? nodeResult.state
+    const warnings = [
+      ...(nodeResult.warnings ?? []),
+      ...(noKeyFallback ? [noKeyFallback] : []),
+    ]
+    // Empty content output is a failed step naming the helper.
+    if (
+      ['llm', 'ask', 'executeWorkflow'].includes(node.type) &&
+      nodeResult.status !== 'skipped' &&
+      !String(output ?? '').trim()
+    ) {
+      const error = `${agent?.name ?? 'The helper'} returned an empty answer for the "${node.name}" step.`
+      await failTask(taskId, userId, workflowRunId, error)
+      return {
+        nodeId: node.id,
+        ok: false,
+        error,
+        durationMs: Date.now() - start,
+        provider: nodeResult.provider,
+        model: nodeResult.model,
+        messagesCreated: 0,
+        ...(warnings.length ? { warnings } : {}),
+      }
+    }
 
     // Write result into shared context and emit a result message.
     await updateSharedContext(userId, workflowRunId, {
@@ -2324,11 +2396,14 @@ async function runNodeExecution(
       durationMs: Date.now() - start,
       provider: nodeResult.provider,
       model: nodeResult.model,
-      messages: [],
+      messagesCreated: 1,
+      ...(warnings.length ? { warnings } : {}),
       // R1: carry the skip through — the sequential loop's critic guard
       // needs it (a skipped node's state is the input echo, not
       // generated content, so it is never evaluated).
       skipped: nodeResult.status === 'skipped',
+      ...(nodeResult.askedAgent ? { askedAgent: nodeResult.askedAgent } : {}),
+      ...(nodeResult.summary ? { summary: nodeResult.summary } : {}),
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -2382,8 +2457,6 @@ function buildUserPrompt(ctx: {
   previousResults: Record<string, unknown>
   sharedContext: AgentExecutionContext['sharedContext']
   node: WorkflowNode
-  /** Rendered team blackboard; absent/empty for single-agent runs. */
-  blackboardText?: string
 }): string {
   const parts: string[] = []
 
@@ -2402,13 +2475,6 @@ function buildUserPrompt(ctx: {
 
   if (ctx.sharedContext.intermediateResults && Object.keys(ctx.sharedContext.intermediateResults).length > 0) {
     parts.push(`\nIntermediate results:\n${JSON.stringify(ctx.sharedContext.intermediateResults, null, 2)}`)
-  }
-
-  // Team runs only: the shared blackboard (whole conversation + shared
-  // context), rendered by getTeamTurnContext. Empty for single-agent runs,
-  // so their prompts are byte-identical to before.
-  if (ctx.blackboardText) {
-    parts.push(`\n${ctx.blackboardText}`)
   }
 
   parts.push(`\nCurrent node: "${ctx.node.name}" (${ctx.node.type})`)

@@ -49,7 +49,9 @@ const { encryptChunkText, decryptChunkText, isEncryptedText } = chunkCrypto
 const USER = jwtFake.USER_A_ID
 
 const V1_TEXT = 'The refund window is seven days.'
-const V1_PREVIEW = `${V1_TEXT.slice(0, 200)}...`
+// Merge round: preview ellipsis only when the text was actually
+// truncated — V1_TEXT is short, so its preview is the text itself.
+const V1_PREVIEW = V1_TEXT
 const PARIS_TEXT = 'The capital of France is Paris.'
 
 function authA() {

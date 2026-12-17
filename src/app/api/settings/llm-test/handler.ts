@@ -22,6 +22,8 @@ const LLM_TEST_MAX = 10
 export async function POST(request: NextRequest) {
   // ── Auth (optional) ─────────────────────────────────────────────────────
   const auth = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (auth instanceof NextResponse) return auth
   if (auth === 'invalid') return loginRequiredResponse()
 
   // ── Parse + validate the key ────────────────────────────────────────────

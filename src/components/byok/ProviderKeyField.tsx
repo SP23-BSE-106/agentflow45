@@ -222,7 +222,7 @@ export function ProviderKeyField({
             <a href="/dashboard/settings#ai-keys" className="text-[var(--accent)] hover:underline">
               Settings → Your AI keys
             </a>
-            . Add it there if you have not saved it yet. The key is never added to this workflow.
+            . Add it there if you have not saved it yet. The key is never added to this agent.
           </p>
         </div>
       ) : (

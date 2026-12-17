@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { EMBEDDING_DIMENSION, EMBEDDING_MODEL } from '@/lib/rag/embeddings'
 import { getIndexStatus, VECTOR_INDEX_NAME, type VectorIndexStatus } from '@/lib/rag/vectorStore'
-import { errorResponse } from '@/lib/api/errors'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { errorResponse, logError } from '@/lib/api/errors'
 
 /**
  * GET /api/settings/system
@@ -33,13 +34,16 @@ function getAppOrigin(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
+  const rl = await rateLimit(`settings:system:${getClientIp(request)}`, { windowMs: 60_000, max: 60 })
+  if (!rl.ok) return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
   try {
     const token = await getSessionTokenFromCookies()
     if (!token) return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     try {
       await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
 
     // Database reachability.
@@ -50,7 +54,7 @@ export async function GET(request: NextRequest) {
       database = { status: 'connected' }
     } catch (e) {
       // No error text: the raw message names server config.
-      console.error('[settings/system] Database ping failed:', e)
+      logError('[settings/system] Database ping failed:', e)
       database = { status: 'error' }
     }
 
@@ -79,7 +83,7 @@ export async function GET(request: NextRequest) {
       },
     })
   } catch (e: unknown) {
-    console.error('[settings/system] Error:', e)
+    logError('[settings/system] Error:', e)
     return errorResponse(e)
   }
 }

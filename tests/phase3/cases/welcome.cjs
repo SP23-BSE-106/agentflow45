@@ -268,7 +268,7 @@ test('welcome: step 2 guide covers the journey in plain words', async () => {
   const lower = html.toLowerCase()
   // Contract req 2 journey: plain words -> edit steps on the canvas ->
   // test in the sandbox -> add your files -> make it live (deploy) ->
-  // teams asking each other questions.
+  // connected agents asking each other questions.
   for (const word of ['canvas', 'sandbox']) {
     assert.ok(lower.includes(word), `welcome guide never mentions "${word}"`)
   }
@@ -276,7 +276,8 @@ test('welcome: step 2 guide covers the journey in plain words', async () => {
     lower.includes('deploy') || lower.includes('make it live') || lower.includes('go live'),
     'welcome guide never mentions making it live (deploy)',
   )
-  assert.ok(lower.includes('team'), 'welcome guide never mentions teams')
+  assert.ok(lower.includes('ask another agent'), 'welcome guide never mentions connected agents')
+  assert.ok(!lower.includes('/dashboard/orchestrate'), 'welcome guide still links the removed page')
 })
 
 test('welcome: Skip sets the seen flag and goes to the dashboard', async () => {

@@ -234,8 +234,13 @@ async function checkTier2Operation(def, op) {
   // Auth: header, query param, or none — exactly as the definition says.
   if (def.auth.placement === 'header') {
     const header = def.auth.header ?? 'Authorization'
-    const prefix = def.auth.prefix ?? 'Bearer'
-    const expected = prefix ? `${prefix} ${creds[def.auth.field]}` : creds[def.auth.field]
+    const prefix = def.auth.prefix ?? (header === 'Authorization' ? 'Bearer' : '')
+    const email = def.auth.basicEmailField ? creds[def.auth.basicEmailField] : ''
+    const expected = email
+      ? `Basic ${Buffer.from(`${email}${def.auth.basicEmailSuffix ?? ''}:${creds[def.auth.field]}`).toString('base64')}`
+      : prefix
+        ? `${prefix} ${creds[def.auth.field]}`
+        : creds[def.auth.field]
     assert.strictEqual(call.headers[header], expected, `${def.id} ${op.name}: ${header} header`)
   } else if (def.auth.placement === 'query') {
     assert.strictEqual(url.searchParams.get(def.auth.param ?? 'api_key'), creds[def.auth.field], `${def.id} ${op.name}: query auth`)
@@ -331,7 +336,7 @@ const HAND_WRITTEN_FIRST_OP = {
   github: { op: 'listRepos', method: 'GET', path: '/user/repos', auth: { kind: 'bearer', field: 'token' } },
   notion: { op: 'search', method: 'POST', path: '/search', auth: { kind: 'bearer', field: 'token' }, extraHeaders: { 'Notion-Version': '2022-06-28' } },
   airtable: { op: 'listRecords', method: 'GET', path: '/v0/', auth: { kind: 'bearer', field: 'token' } },
-  discord: { op: 'sendMessage', method: 'POST', path: '/channels/', auth: { kind: 'bearer', field: 'token' } },
+  discord: { op: 'sendMessage', method: 'POST', path: '/channels/', auth: { kind: 'bearer', field: 'token', prefix: 'Bot' } },
   telegram: { op: 'sendMessage', method: 'POST', path: '/sendMessage', auth: { kind: 'path' } },
   trello: { op: 'listBoards', method: 'GET', path: '/members/me/boards', auth: { kind: 'query', params: ['key', 'token'] } },
   asana: { op: 'listTasks', method: 'GET', path: '/tasks', auth: { kind: 'bearer', field: 'token' } },
@@ -361,7 +366,7 @@ test('integrations catalog: every hand-written adapter first operation builds th
     assert.ok(call.url.includes(expected.path), `${id} ${expected.op}: URL ${call.url} must contain ${expected.path}`)
     assert.ok(!call.url.includes('{'), `${id} ${expected.op}: unresolved placeholder in ${call.url}`)
     if (expected.auth.kind === 'bearer') {
-      assert.strictEqual(call.headers.Authorization, `Bearer ${creds[expected.auth.field]}`, `${id} ${expected.op}: Authorization header`)
+      assert.strictEqual(call.headers.Authorization, `${expected.auth.prefix ?? 'Bearer'} ${creds[expected.auth.field]}`, `${id} ${expected.op}: Authorization header`)
     } else if (expected.auth.kind === 'query') {
       const url = new URL(call.url)
       for (const param of expected.auth.params) {

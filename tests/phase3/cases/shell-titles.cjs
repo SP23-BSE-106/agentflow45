@@ -54,7 +54,6 @@ const readSrc = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
 const LAYOUT_SRC = readSrc('src/components/layout/DashboardLayout.tsx')
 const SIDEBAR_SRC = readSrc('src/components/ui/Sidebar.tsx')
 const GLOBALS_SRC = readSrc('src/app/globals.css')
-const TEAMS_SRC = readSrc('src/app/teams/page.tsx')
 const AGENTS_SRC = readSrc('src/app/dashboard/agents/page.tsx')
 const WELCOME_SRC = readSrc('src/components/welcome/WelcomePageClient.tsx')
 const PROVIDER_SRC = readSrc('src/components/byok/ProviderKeyField.tsx')
@@ -67,9 +66,9 @@ test('title: dashboard is Overview, agents is My Agents', () => {
   assert.strictEqual(getPageTitle('/dashboard/agents/create'), 'Agent Creator')
 })
 
-test('title: teams, including a team detail route', () => {
-  assert.strictEqual(getPageTitle('/teams'), 'Teams')
-  assert.strictEqual(getPageTitle('/teams/abc123'), 'Teams')
+test('title: removed Teams and run-together routes have no title entry', () => {
+  assert.strictEqual(getPageTitle('/teams'), 'Dashboard')
+  assert.strictEqual(getPageTitle('/dashboard/orchestrate'), 'Overview')
 })
 
 test('title: the rest of the shell routes', () => {
@@ -81,11 +80,10 @@ test('title: the rest of the shell routes', () => {
     ['/dashboard/billing', 'Billing'],
     ['/dashboard/payment', 'Payment'],
     ['/dashboard/credentials', 'Credentials'],
-    ['/dashboard/orchestrate', 'Run helpers together'],
     ['/dashboard/profile', 'Profile'],
     ['/dashboard/settings', 'Settings'],
     ['/testing-sandbox', 'Testing Sandbox'],
-    ['/workflow-builder', 'Workflow Builder'],
+    ['/workflow-builder', 'Agent Builder'],
     ['/docs', 'Documentation'],
   ]
   for (const [path, title] of cases) {
@@ -96,9 +94,7 @@ test('title: the rest of the shell routes', () => {
 test('title: short titles keep long names off the phone header', () => {
   assert.strictEqual(getPageShortTitle('/dashboard/analytics'), 'Analytics')
   assert.strictEqual(getPageShortTitle('/dashboard/templates'), 'Templates')
-  assert.strictEqual(getPageShortTitle('/dashboard/orchestrate'), 'Orchestrate')
   assert.strictEqual(getPageShortTitle('/dashboard/agents'), 'Agents')
-  assert.strictEqual(getPageShortTitle('/teams'), 'Teams')
 })
 
 test('title: the fallback is only for genuinely unknown routes', () => {
@@ -106,16 +102,18 @@ test('title: the fallback is only for genuinely unknown routes', () => {
   assert.strictEqual(getPageShortTitle('/something-unknown'), 'Dashboard')
 })
 
-// ── Teams has a way in ──────────────────────────────────────────────────
+// ── Removed pages have no way in ───────────────────────────────────────
 
-test('nav: Teams is in the sidebar, right after Run helpers together', () => {
-  const teams = NAV_ITEMS.filter((item) => item.href === '/teams')
-  assert.strictEqual(teams.length, 1, 'exactly one Teams nav item')
-  assert.strictEqual(teams[0].name, 'Teams')
-  const names = NAV_ITEMS.map((item) => item.name)
+test('nav: Teams and Run helpers together are gone from sidebar and search', () => {
+  assert.ok(!NAV_ITEMS.some((item) => item.href === '/teams'), 'Teams nav item must be gone')
   assert.ok(
-    names.indexOf('Teams') === names.indexOf('Run helpers together') + 1,
-    'Teams sits right after Run helpers together',
+    !NAV_ITEMS.some((item) => item.href === '/dashboard/orchestrate'),
+    'Run helpers together nav item must be gone',
+  )
+  assert.ok(!SEARCHABLE_PAGES.some((page) => page.href === '/teams'), 'Teams search entry must be gone')
+  assert.ok(
+    !SEARCHABLE_PAGES.some((page) => page.href === '/dashboard/orchestrate'),
+    'Run helpers together search entry must be gone',
   )
 })
 
@@ -125,16 +123,6 @@ test('title: the removed approvals route falls back to the generic title', () =>
   assert.ok(
     !NAV_ITEMS.some((item) => item.href === '/dashboard/approvals'),
     'the sidebar still links to the removed approvals route',
-  )
-})
-
-test('search: Teams is in the header search index', () => {
-  const teams = SEARCHABLE_PAGES.filter((page) => page.href === '/teams')
-  assert.strictEqual(teams.length, 1, 'exactly one Teams search entry')
-  assert.strictEqual(teams[0].title, 'Teams')
-  assert.ok(
-    teams[0].keywords.toLowerCase().includes('team'),
-    'Teams search entry carries team keywords',
   )
 })
 
@@ -212,13 +200,6 @@ test('shell: no native dialogs, no dead buttons, no hard-coded grays', () => {
   assert.ok(
     !AGENTS_SRC.includes('select-none text-left'),
     'agents page root must not disable text selection',
-  )
-  for (const grey of ['text-gray-500', 'text-red-600', 'bg-gray-100', 'border-gray-400']) {
-    assert.ok(!TEAMS_SRC.includes(grey), `teams page must not use ${grey}`)
-  }
-  assert.ok(
-    !TEAMS_SRC.includes('disabled={creating || !name.trim()}'),
-    'teams Create must stay enabled and validate on tap',
   )
   assert.ok(
     WELCOME_SRC.includes('setSaveError("Enter your key first.")'),

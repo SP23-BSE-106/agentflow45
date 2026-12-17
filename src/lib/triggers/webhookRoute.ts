@@ -42,6 +42,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 import { ObjectId, type Db } from 'mongodb'
 
 import { isAgentPaused } from '@/lib/agents/paused'
@@ -56,11 +57,23 @@ import {
   type WebhookMode,
 } from '@/lib/triggers/webhooks'
 import { resolveWebhookResponse } from '@/lib/triggers/respond'
+import {
+  deploymentAnswerText,
+  sanitizeTraceForDeployment,
+} from '@/lib/workflow/sourceVisibility'
 
 async function readInput(request: NextRequest): Promise<{ input: string } | { error: string; status: number }> {
   const contentType = request.headers.get('content-type') || ''
   if (contentType.includes('application/json')) {
-    const body = await request.json().catch(() => null)
+    const text = await request.text().catch(() => '')
+    if (!text.trim()) return { input: '' }
+    let body: unknown
+    try {
+      body = JSON.parse(text)
+    } catch {
+      // Malformed JSON used to become an empty input and run anyway.
+      return { error: 'Request body is not valid JSON.', status: 400 }
+    }
     if (body === null || body === undefined) return { input: '' }
     return { input: typeof body === 'string' ? body : JSON.stringify(body) }
   }
@@ -223,6 +236,33 @@ export async function webhookPost(
     userId = String(agent.userId)
   }
 
+  // Duplicate delivery: providers retry webhooks, and a retry must not
+  // re-run side effects. When the caller sends an idempotency/event id
+  // header, claim it once; a repeat answers 200 duplicate without
+  // running. (No header = no dedupe possible; the run proceeds.)
+  const deliveryId =
+    request.headers.get('idempotency-key') ||
+    request.headers.get('x-event-id') ||
+    request.headers.get('x-delivery-id') ||
+    request.headers.get('x-github-delivery')
+  if (deliveryId) {
+    const claimKey = `${workflowId}:${webhookMode}:${deliveryId.slice(0, 200)}`
+    try {
+      await db.collection('webhook_deliveries').createIndex({ claimKey: 1 }, { unique: true })
+    } catch { /* index exists or fake store */ }
+    const seen = await db.collection('webhook_deliveries').findOne({ claimKey })
+    if (seen) {
+      return NextResponse.json({ executed: false, duplicate: true, agentId: workflowId })
+    }
+    try {
+      await db.collection('webhook_deliveries').insertOne({
+        claimKey, workflowId, mode: webhookMode, createdAt: new Date(),
+      })
+    } catch {
+      return NextResponse.json({ executed: false, duplicate: true, agentId: workflowId })
+    }
+  }
+
   // T2: note the receipt on the agent doc for the "last received" line.
   // Runs after the token check above, so only genuine receipts are noted.
   await recordWebhookReceipt(db, workflowId, read.input)
@@ -235,9 +275,18 @@ export async function webhookPost(
   try {
     result = await runWorkflow({ db, userId, agentId: workflowId, input: read.input })
   } catch (error) {
-    const status = (error as { status?: number }).status ?? 500
-    const message = error instanceof Error ? error.message : 'Workflow run failed'
-    return NextResponse.json({ error: message }, { status })
+    // The webhook caller is unauthenticated (merge round): only a
+    // deliberate 4xx refusal (agent not found, paused, …) echoes its
+    // plain message. Anything else — including a thrown status
+    // outside 400-499 — is a generic 500; the raw error is logged
+    // scrubbed, never returned.
+    const status = (error as { status?: unknown }).status
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      const message = error instanceof Error ? error.message : 'Workflow run failed'
+      return NextResponse.json({ error: message }, { status })
+    }
+    logError('webhook run', error)
+    return NextResponse.json({ error: 'Workflow run failed. Try again.' }, { status: 500 })
   }
 
   if (!result.ok) {
@@ -246,30 +295,51 @@ export async function webhookPost(
         executed: false,
         agentId: result.agentId,
         agentName: result.agentName,
-        output: result.output,
-        error: result.error || 'Workflow run failed',
-        trace: result.trace,
+        // Sources by mode: a webhook caller is an end user — clean
+        // answer, sanitized trace, no source fields (the owner's run
+        // record keeps them).
+        output: deploymentAnswerText(result.output, result.sources),
+        // Generic to the unauthenticated caller; the real failure is
+        // on the run record for the owner (merge round).
+        error: 'Workflow run failed',
+        trace: sanitizeTraceForDeployment(
+          result.trace as Array<Record<string, unknown>> | undefined,
+          result.sources,
+        ),
         deployed: result.deployed,
       },
       { status: 500 },
     )
   }
 
-  const shaped = resolveWebhookResponse(graph, result.output)
+  // Shape only when a Respond node actually ran ok in this run — a
+  // node sitting on an untaken branch must not fabricate the reply.
+  const respondRan = (result.trace ?? []).some(
+    (step) => step.type === 'respondToWebhook' && step.ok,
+  )
+  // Sources by mode: the clean answer is what gets shaped and sent —
+  // a Respond body built from the run output inherits the scrub, and
+  // a configured body is scrubbed the same way before it leaves.
+  const cleanOutput = deploymentAnswerText(result.output, result.sources)
+  const shaped = respondRan ? resolveWebhookResponse(graph, cleanOutput) : null
   if (shaped) {
-    return new NextResponse(shaped.body, { status: shaped.status, headers: shaped.headers })
+    return new NextResponse(deploymentAnswerText(shaped.body, result.sources), {
+      status: shaped.status,
+      headers: shaped.headers,
+    })
   }
 
   return NextResponse.json({
     executed: true,
     agentId: result.agentId,
     agentName: result.agentName,
-    output: result.output,
+    output: cleanOutput,
     model: result.model,
     provider: result.provider,
-    sources: result.sources,
-    trace: result.trace,
+    trace: sanitizeTraceForDeployment(
+      result.trace as Array<Record<string, unknown>> | undefined,
+      result.sources,
+    ),
     deployed: result.deployed,
-    grounded: result.grounded,
   })
 }

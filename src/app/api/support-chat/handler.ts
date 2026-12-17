@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 
 import { isCrossOriginRequest } from '@/lib/originCheck'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { MAX_INPUT_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
 import { validateExecuteHistory } from '@/lib/workflow/runWorkflow'
 import * as execute from '../execute/handler'
+import { deploymentAnswerText } from '@/lib/workflow/sourceVisibility'
 
 const SUPPORT_CHAT_RATE_LIMIT = { windowMs: 60_000, max: 20 }
 
@@ -94,12 +96,12 @@ export async function POST(request: NextRequest) {
           .slice(0, 6)
       : []
 
-    return NextResponse.json({ output: result.output, suggestions })
+    // Sources by mode: the public widget is deployment — clean answer
+    // only (the execute call above already shapes it; this is the
+    // belt to that braces, at the widget's own boundary).
+    return NextResponse.json({ output: deploymentAnswerText(result.output), suggestions })
   } catch (error) {
-    console.error(
-      '[support-chat] Agent execution failed.',
-      error instanceof Error ? error.message : 'Unknown error',
-    )
+    logError('support-chat', error)
     return NextResponse.json({ error: publicError(502) }, { status: 502 })
   }
 }

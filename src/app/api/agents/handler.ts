@@ -5,11 +5,12 @@ import { ObjectId } from 'mongodb'
 import { getDb } from '@/lib/mongo/mongo'
 import { MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_PROMPT_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { GUEST_LOGIN_REQUIRED, getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED, getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
 import { encrypt } from '@/lib/crypto'
 import {
   agentNameFromPrompt,
   cleanAgentName,
+  isGenericAgentName,
   isDuplicateAgentName,
   isPlaceholderAgentName,
   isUsableAgentName,
@@ -27,13 +28,16 @@ import { hasActiveAccess, type SubscriptionLike } from '@/lib/payments'
 import { planForUser } from '@/lib/billing/plans'
 import { checkEntitlement } from '@/lib/billing/entitlements'
 import { countAgents } from '@/lib/billing/metering'
+import { claimCapSlot, releaseCapSlot } from '@/lib/billing/capClaims'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { auditAgentLifecycle } from '@/lib/audit'
 import { saveAgentVersion } from '@/lib/agentVersionStore'
 import { validateWorkflowGraph } from '@/lib/workflow/condition'
+import { repairAskWiring } from '@/lib/workflow/graphInvariants'
 import { validateAgentFields } from '@/lib/agents/validation'
 import { getAgentGreeting } from '@/lib/agents/greeting'
 import { validateScheduleInput } from '@/lib/agents/scheduleInput'
+import { verifyOwnedDocumentIds } from '@/lib/rag/agentFileScope'
 
 export async function GET(request: NextRequest) {
   // Rate limit (Lane A3, D1 remainder): list is a read, 60/min per client IP.
@@ -42,6 +46,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Too many requests', retryAfterMs: listRl.retryAfterMs }, { status: 429 })
   }
   const auth = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (auth instanceof NextResponse) return auth
   if (auth === 'invalid') return loginRequiredResponse()
   // Guest mode: a guest has no saved agents — empty list, never another
   // user's agents and never a shared/demo account.
@@ -54,6 +60,7 @@ export async function GET(request: NextRequest) {
     .collection('agents')
     .find({ userId }, { projection: { userApiKey: 0, webhookSecret: 0 } }) // never expose the encrypted key or the webhook token
     .sort({ createdAt: -1 })
+    .limit(500)
     .toArray()
 
   // Support workflow (D4): backfill the greeting on read for agents
@@ -81,8 +88,9 @@ export async function POST(request: NextRequest) {
   let payload
   try {
     payload = await verifyJwtSession(token)
-  } catch {
-    return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+  } catch (error) {
+    // DB/config fault is a plain 503, not \"log in again\" (merge round).
+    return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
   }
 
   const userId = payload.sub
@@ -92,8 +100,28 @@ export async function POST(request: NextRequest) {
   }
 
   const body = await request.json().catch(() => null)
-  if (!body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
+  }
+  // Lane D: wrong-typed fields crashed on .trim() (500) or were stored
+  // raw (arbitrary status/tags/provider). Refuse them plainly.
+  for (const field of ['name', 'description', 'prompt', 'llmProvider', 'userApiKey'] as const) {
+    if (body[field] !== undefined && body[field] !== null && typeof body[field] !== 'string') {
+      return NextResponse.json({ error: `${field} must be text.` }, { status: 400 })
+    }
+  }
+  if (body.status !== undefined && !['draft', 'active', 'paused'].includes(body.status)) {
+    return NextResponse.json({ error: 'status must be one of: draft, active, paused.' }, { status: 400 })
+  }
+  if (
+    body.tags !== undefined &&
+    (!Array.isArray(body.tags) || body.tags.length > 20 ||
+      body.tags.some((tag: unknown) => typeof tag !== 'string' || tag.length > 40))
+  ) {
+    return NextResponse.json({ error: 'tags must be a list of at most 20 short words.' }, { status: 400 })
+  }
+  if (body.autoName !== undefined && typeof body.autoName !== 'boolean') {
+    return NextResponse.json({ error: 'autoName must be true or false.' }, { status: 400 })
   }
 
   // A workflow with an unsafe Condition node is refused at save time, not
@@ -103,6 +131,9 @@ export async function POST(request: NextRequest) {
     if (workflowError) {
       return NextResponse.json({ error: workflowError }, { status: 400 })
     }
+    // Save-time invariant: an ask-another-agent step's answer must be
+    // consumed by a combine/answer step in every saved agent.
+    body.workflow = repairAskWiring(body.workflow).workflow
   }
 
   // Over-long text fields are refused before they reach the database.
@@ -135,11 +166,18 @@ export async function POST(request: NextRequest) {
   // saves under the neutral "New Agent" base; a non-autosave caller
   // gets the 400 below instead of a placeholder agent.
   const typedName = cleanAgentName(name)
-  const usableTypedName =
-    typedName && !isPlaceholderAgentName(typedName) ? typedName : ''
   const promptText = typeof prompt === 'string' ? prompt.trim() : ''
   const descriptionText = typeof description === 'string' ? description.trim() : ''
   const sourceText = promptText || descriptionText
+  // Round 10: a workflow-derived/generic supplied name ("By This
+  // Workflow Agent", the AI design name riding the save) never wins
+  // when a prompt exists to derive a proper name from.
+  const usableTypedName =
+    typedName &&
+    !isPlaceholderAgentName(typedName) &&
+    !(sourceText && isGenericAgentName(typedName))
+      ? typedName
+      : ''
   let requested = usableTypedName
   if (!requested && sourceText) {
     requested = agentNameFromPrompt(sourceText, 'New Agent')
@@ -221,7 +259,7 @@ export async function POST(request: NextRequest) {
 
   const settings = await db.collection('workspace_settings').findOne({ userId })
   if (settings?.permissions?.canEditWorkflows === false) {
-    return NextResponse.json({ error: 'Workflow editing permission is disabled for this workspace.' }, { status: 403 })
+    return NextResponse.json({ error: 'Agent editing permission is disabled for this workspace.' }, { status: 403 })
   }
   await ensureAgentNameIndex(db)
   // Agents saved before uniqueness was enforced can still share a name; clean
@@ -255,6 +293,21 @@ export async function POST(request: NextRequest) {
       ? getAgentGreeting({ name: agentName, systemPrompt: agentFields.fields.systemPrompt })
       : undefined
 
+  // Claim the agent slot atomically right before the insert (Lane B):
+  // the gate above ran before name repair, and count-then-insert let
+  // parallel creates each pass and together overshoot the cap. The
+  // claim is a conditional counter increment — exactly one racer gets
+  // the last slot. Released again if the insert fails.
+  const claim = await claimCapSlot(db, {
+    userId,
+    kind: 'agent',
+    plan,
+    currentCount: await countAgents(db, userId),
+  })
+  if (!claim.claimed) {
+    return NextResponse.json({ error: claim.reason }, { status: 403 })
+  }
+
   let result
   try {
     result = await db.collection('agents').insertOne({
@@ -276,9 +329,9 @@ export async function POST(request: NextRequest) {
       tags: Array.isArray(tags) ? tags : [],
       // Files selected for this agent only (2026-12-16). Empty/absent =
       // the agent reads no files, never the whole library.
-      documentIds: Array.isArray(body.documentIds)
-        ? body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
-        : [],
+      // Verified live + owned: a dead or foreign id is never stored
+      // as this agent's file selection.
+      documentIds: await verifyOwnedDocumentIds(db, userId, body.documentIds),
       workflowVersion: 1,
       ...(createSchedule ? { schedule: createSchedule } : {}),
       // P1-1: the orchestrator's critic lookup, budgets and
@@ -298,6 +351,8 @@ export async function POST(request: NextRequest) {
       updatedAt: now,
     })
   } catch (error) {
+    // The insert did not happen: hand the claimed slot back.
+    await releaseCapSlot(db, { userId, kind: 'agent' })
     if (isDuplicateKeyError(error)) {
       return NextResponse.json(
         { error: `You already have an agent named "${agentName}". Choose a different name.` },
@@ -324,7 +379,7 @@ export async function POST(request: NextRequest) {
     prompt: prompt?.trim() ?? '',
     workflow: workflow ?? undefined,
     llmProvider: llmProvider ?? undefined,
-    notes: 'Initial workflow version',
+    notes: 'Initial agent version',
   })
 
   return NextResponse.json(inserted, { status: 201 })

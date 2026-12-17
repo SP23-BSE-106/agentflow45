@@ -122,13 +122,13 @@ t("unknown placement target still adds, and says so", () => {
   eq(out.edges.length, g.edges.length, "no edge created");
 });
 
-t("a files step is a linked rag node: config { topK: 3 } and the reply names the file it needs (§8)", () => {
+t("a files step is a linked rag node: config {} (topK inherited) and the reply names the file it needs (§8)", () => {
   const g = baseGraph();
   const r = E.runKimiCommand("add a files step after the start", g);
   eq(kinds(r), ["add-node", "connect"], "actions");
   const created = r.actions[0].node;
   eq(created.data.type, "RAG Node", "type");
-  eq(created.data.config, { topK: 3 }, "config is the shared rag shape, not a bare node");
+  eq(created.data.config, {}, "config is the shared rag shape (no stamped topK), not a bare node");
   assert(r.actions[1].source === "n1", "wired after the start (the trigger)");
   assert(/uploaded files/.test(r.reply) && /RAG page/.test(r.reply), `reply must name the file need, got: ${r.reply}`);
 });

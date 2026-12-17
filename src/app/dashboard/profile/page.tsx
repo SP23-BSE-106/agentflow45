@@ -62,7 +62,10 @@ export default function ProfilePage() {
         const data = (await res.json().catch(() => ({}))) as ProfileResponse;
 
         if (!data.user) {
-          router.push("/login");
+          // Only a real signed-out answer goes to login; a server or
+          // network failure must not pretend the session ended.
+          if (res.status === 401) router.push("/login");
+          else setStatusError("Your profile could not be loaded. Refresh the page to try again.");
           return;
         }
 
@@ -71,7 +74,7 @@ export default function ProfilePage() {
         setAvatarBase64(data.user.avatarUrl || "");
         setPreferences({ marketingEmails: Boolean(data.user.preferences?.marketingEmails) });
       } catch {
-        router.push("/login");
+        setStatusError("Your profile could not be loaded — check your connection and refresh the page.");
       } finally {
         setLoading(false);
       }
@@ -132,7 +135,7 @@ export default function ProfilePage() {
       }
 
       if (data.emailChangePendingVerification) {
-        setStatusMessage(data.message || "Email changed. Verify your new email address.");
+        setStatusMessage(data.message || "Check your new email to confirm the change.");
       } else {
         setStatusMessage("Profile updated successfully.");
       }
@@ -172,7 +175,7 @@ export default function ProfilePage() {
         throw new Error(data.error || "Failed to change password");
       }
 
-      setPasswordStatusMessage("Password updated successfully.");
+      setPasswordStatusMessage("Password updated successfully. Other devices have been signed out.");
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -201,8 +204,12 @@ export default function ProfilePage() {
     setStatusError("");
     setStatusMessage("");
 
-    const b64 = await fileToBase64(file);
-    setAvatarBase64(b64);
+    try {
+      const b64 = await fileToBase64(file);
+      setAvatarBase64(b64);
+    } catch {
+      setStatusError("That photo could not be read. Try a different JPG or PNG.");
+    }
   };
 
   if (loading) {
@@ -231,6 +238,7 @@ export default function ProfilePage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
           <div className="lg:col-span-2 space-y-6 min-w-0">
+            <form onSubmit={handleSaveProfile} className="space-y-6">
             <div className="panel">
               <div className="flex items-center gap-3 mb-6">
                 <span className="text-[var(--muted)] shrink-0">
@@ -238,7 +246,7 @@ export default function ProfilePage() {
                 </span>
                 <div>
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text)]">About you</h3>
-                  <p className="text-[11px] text-[var(--muted)]">Name, email, photo, and what we may email you about.</p>
+                  <p className="text-[11px] text-[var(--muted)]">Name, email, and photo.</p>
                 </div>
               </div>
 
@@ -249,6 +257,7 @@ export default function ProfilePage() {
                     className="input"
                     value={profileName}
                     onChange={(e) => setProfileName(e.target.value)}
+                    autoComplete="name"
                     required
                   />
                 </Field>
@@ -260,6 +269,7 @@ export default function ProfilePage() {
                     type="email"
                     value={profileEmail}
                     onChange={(e) => setProfileEmail(e.target.value)}
+                    autoComplete="email"
                     required
                   />
                 </Field>
@@ -295,21 +305,8 @@ export default function ProfilePage() {
                 </div>
               </div>
 
-              <div className="mt-6">
-                <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text)]">What we may email you about</div>
-                <label className="mt-3 flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(preferences.marketingEmails)}
-                    onChange={(e) => setPreferences((p) => ({ ...p, marketingEmails: e.target.checked }))}
-                    className="w-4 h-4 accent-[var(--accent)]"
-                  />
-                  <span className="text-xs text-[var(--muted)]">News and offers by email</span>
-                </label>
-              </div>
             </div>
 
-            <form onSubmit={handleSaveProfile}>
               <div className="panel space-y-4">
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text)]">Save Profile</h4>
                 <p className="text-[11px] text-[var(--muted)] leading-relaxed">
@@ -338,9 +335,11 @@ export default function ProfilePage() {
               <div className="flex items-start gap-3">
                 <Shield className="icon-lg text-[var(--accent)] flex-shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <h5 className="text-xs font-semibold text-[var(--text)]">Stored safely on this computer</h5>
+                  <h5 className="text-xs font-semibold text-[var(--text)]">Stored safely</h5>
                   <p className="text-[11px] text-[var(--muted)] leading-relaxed">
-                    AgentFlow keeps your passwords and keys on this computer. They are never sent anywhere else.
+                    Your password is stored only as a one-way hash on the AgentFlow
+                    server, and saved AI keys are encrypted there. Keys you add as a
+                    guest stay in this browser tab only.
                   </p>
                 </div>
               </div>

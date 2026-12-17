@@ -93,8 +93,8 @@ test('auth: verification token is stored hashed and is single-use', async () => 
     'verification token is stored in plain text on the pending record',
   )
 
-  const first = await verifyEmail.GET(
-    req(`http://localhost:3000/api/auth/verify-email?token=${token}`, { method: 'GET' }),
+  const first = await verifyEmail.POST(
+    req(`http://localhost:3000/api/auth/verify-email?token=${token}`, { method: 'POST' }),
   )
   assert.ok(first.status === 302 || first.status === 307, `verify answered ${first.status}`)
   assert.ok(
@@ -104,8 +104,8 @@ test('auth: verification token is stored hashed and is single-use', async () => 
   const user = await db.collection('users').findOne({ email: 'verify@example.com' })
   assert.ok(user, 'verified user was not created')
 
-  const second = await verifyEmail.GET(
-    req(`http://localhost:3000/api/auth/verify-email?token=${token}`, { method: 'GET' }),
+  const second = await verifyEmail.POST(
+    req(`http://localhost:3000/api/auth/verify-email?token=${token}`, { method: 'POST' }),
   )
   assert.strictEqual(second.status, 400, 'reused verification token was accepted')
   const users = await db.collection('users').find({ email: 'verify@example.com' }).toArray()

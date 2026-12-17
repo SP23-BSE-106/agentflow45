@@ -20,15 +20,12 @@ const nextConfig: NextConfig = {
     // Measured by the perf probe before/after.
     optimizePackageImports: ["lucide-react", "framer-motion"],
   },
-  // /api/supervisor/plan moved into the /api/orchestrate catch-all (the
-  // Vercel Hobby plan allows 12 serverless functions and the project was at
-  // 14). The old URL keeps working through this rewrite. The automation entry
-  // points are folded the same way — webhooks, triggers/check and forms
-  // into /api/orchestrate, executions into /api/runs — so the public URLs
-  // stay exactly as documented while the function count stays at 12.
+  // The Vercel Hobby plan allows 12 serverless functions, so entry
+  // points are folded: webhooks, triggers/check and forms into the
+  // internal /api/orchestrate dispatch, executions into /api/runs — the
+  // public URLs stay exactly as documented.
   async rewrites() {
     return [
-      { source: '/api/supervisor/plan', destination: '/api/orchestrate/plan' },
       // Test-webhook registration (Lane A5): the specific register path
       // must come BEFORE the generic /api/webhooks/:workflowId/:mode
       // rewrite, or the :mode slot would swallow 'test' and 404.
@@ -73,6 +70,13 @@ const nextConfig: NextConfig = {
           { key: 'X-Frame-Options', value: 'DENY' },
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'Referrer-Policy', value: 'no-referrer' },
+          // The app uses no camera/microphone/geolocation (verified by
+          // grep: no getUserMedia/geolocation call sites), so deny them
+          // outright instead of leaving the browser default.
+          {
+            key: 'Permissions-Policy',
+            value: 'camera=(), microphone=(), geolocation=()',
+          },
         ],
       },
     ]

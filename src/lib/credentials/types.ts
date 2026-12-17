@@ -172,7 +172,7 @@ export const CREDENTIAL_TYPES: Record<string, CredentialType> = {
     name: 'selfHostedToken',
     displayName: 'Self-hosted Instance + Token',
     properties: [
-      { name: 'baseUrl', displayName: 'Instance Base URL (https://…)', type: 'string', required: true },
+      { name: 'baseUrl', displayName: 'Instance Base URL (public https://… only — private/local hosts are blocked)', type: 'string', required: true },
       { name: 'token', displayName: 'API Token', type: 'password', required: true, secret: true },
     ],
   },
@@ -182,7 +182,8 @@ export const CREDENTIAL_TYPES: Record<string, CredentialType> = {
     displayName: 'Jira Cloud (instance + token)',
     properties: [
       { name: 'baseUrl', displayName: 'Jira Base URL (https://<site>.atlassian.net)', type: 'string', required: true },
-      { name: 'accessToken', displayName: 'API Token', type: 'password', required: true, secret: true },
+      { name: 'email', displayName: 'Account Email (required with an API token; leave empty for an OAuth access token)', type: 'string' },
+      { name: 'accessToken', displayName: 'API Token (with email) or OAuth Access Token (without email)', type: 'password', required: true, secret: true },
     ],
   },
   salesforceAuth: {
@@ -198,7 +199,8 @@ export const CREDENTIAL_TYPES: Record<string, CredentialType> = {
     displayName: 'Zendesk (subdomain + token)',
     properties: [
       { name: 'baseUrl', displayName: 'Zendesk Base URL (https://<subdomain>.zendesk.com)', type: 'string', required: true },
-      { name: 'token', displayName: 'API Token', type: 'password', required: true, secret: true },
+      { name: 'email', displayName: 'Account Email (required with an API token; leave empty for an OAuth access token)', type: 'string' },
+      { name: 'token', displayName: 'API Token (with email) or OAuth Access Token (without email)', type: 'password', required: true, secret: true },
     ],
   },
   shopifyAuth: {
@@ -245,7 +247,7 @@ export const CREDENTIAL_TYPES: Record<string, CredentialType> = {
     name: 'rocketChatAuth',
     displayName: 'Rocket.Chat (instance + auth token + user id)',
     properties: [
-      { name: 'baseUrl', displayName: 'Instance Base URL (https://…)', type: 'string', required: true },
+      { name: 'baseUrl', displayName: 'Instance Base URL (public https://… only — private/local hosts are blocked)', type: 'string', required: true },
       { name: 'authToken', displayName: 'Auth Token', type: 'password', required: true, secret: true },
       { name: 'userId', displayName: 'User ID', type: 'string', required: true },
     ],

@@ -11,7 +11,7 @@ export const PRO_PRICE_CENTS = 1900 // $19.00
 export const PRO_PRICE_CURRENCY = 'usd'
 export const PRO_PLAN_DAYS = 30
 
-/** One row per Stripe event id (or verify-session grant) that already ran. */
+/** One row per Stripe event id (or checkout-session grant) that already ran. */
 export type ProcessedStripeEvent = {
   _id: string
   type: string
@@ -21,6 +21,46 @@ export type ProcessedStripeEvent = {
 
 export function proSubscriptionEndsAt(from: Date = new Date()): Date {
   return new Date(from.getTime() + PRO_PLAN_DAYS * 24 * 60 * 60 * 1000)
+}
+
+/**
+ * The paid-through date after one more Pro purchase: 30 days stacked on
+ * whatever paid time is left, never a reset to 30 days from now. Buying
+ * again with 90 days left gives 120, not 30 — a purchase must never
+ * shorten the term the user already paid for. A lapsed or paused term
+ * restarts from now.
+ */
+export function proGrantEndsAt(user: SubscriptionLike, now: Date = new Date()): Date {
+  const currentEndsAt = subscriptionEndsAtOf(user)
+  const base =
+    isProActive(user, now) && currentEndsAt && currentEndsAt.getTime() > now.getTime()
+      ? currentEndsAt
+      : now
+  return proSubscriptionEndsAt(base)
+}
+
+/**
+ * The dedupe key for one paid checkout session, shared by the webhook and
+ * verify-session so the same session grants Pro exactly once whichever
+ * path runs first (or however late the other path replays it).
+ */
+export function checkoutGrantKey(sessionId: string): string {
+  return `checkout-session:${sessionId}`
+}
+
+/** The pre-unification verify-session grant key; still honoured as granted. */
+export function legacyVerifyGrantKey(sessionId: string): string {
+  return `verify-session:${sessionId}`
+}
+
+/**
+ * Whether this deployment must only accept live-mode Stripe objects.
+ * Production is live; every other environment is test. A live-mode
+ * session/event in a test deployment (or the reverse) is a mode mix-up
+ * and must grant nothing.
+ */
+export function expectedStripeLivemode(): boolean {
+  return process.env.NODE_ENV === 'production'
 }
 
 /**
@@ -85,12 +125,30 @@ export function isProActive(user: SubscriptionLike, now: Date = new Date()): boo
  * arriving.
  */
 export function effectiveSubscriptionStatus(user: SubscriptionLike, now: Date = new Date()): string {
-  const stored = user.subscriptionStatus ?? (user.subscriptionPlan === 'pro' ? 'active' : 'trialing')
-  if (user.subscriptionPlan === 'pro' && (stored === 'active' || stored === 'canceled')) {
-    if (!isProActive(user, now)) return 'expired'
+  if (user.subscriptionPlan === 'pro') {
+    const stored = user.subscriptionStatus ?? 'active'
+    if (stored === 'active' || stored === 'canceled') {
+      if (!isProActive(user, now)) return 'expired'
+      return stored
+    }
     return stored
   }
-  return stored
+  // Not a Pro record: a stored `active` is not a paid plan, and a trial
+  // whose window has passed is expired, whatever the stored row says.
+  const stored = user.subscriptionStatus ?? 'trialing'
+  if (
+    stored === 'past_due' ||
+    stored === 'unpaid' ||
+    stored === 'incomplete' ||
+    stored === 'incomplete_expired' ||
+    stored === 'pending_approval'
+  ) {
+    return stored
+  }
+  const trialEnds = effectiveTrialEndsAt(user)
+  if (trialEnds && trialEnds.getTime() <= now.getTime()) return 'expired'
+  if (stored === 'expired') return 'expired'
+  return 'trialing'
 }
 
 /**
@@ -113,6 +171,7 @@ export type PaidSessionLike = {
   currency?: string | null
   payment_status?: string | null
   status?: string | null
+  livemode?: boolean | null
   metadata?: Record<string, string | undefined | null> | null
 }
 
@@ -127,9 +186,15 @@ export function checkSessionGrantsPro(
   callerUserId?: string,
 ): string | null {
   if (session.mode !== 'payment') return 'This checkout session is not a one-time payment.'
+  if (session.status !== 'complete') return 'This checkout session is not complete.'
   if (session.payment_status !== 'paid') return 'Payment incomplete or pending.'
-  if (typeof session.amount_total !== 'number' || session.amount_total < PRO_PRICE_CENTS) {
+  // Exact amount: checkout has automatic tax off and promotion codes off,
+  // so a paid session for anything but the fixed price is not this product.
+  if (session.amount_total !== PRO_PRICE_CENTS) {
     return `Paid amount does not match the Pro price of $${(PRO_PRICE_CENTS / 100).toFixed(2)}.`
+  }
+  if (typeof session.livemode === 'boolean' && session.livemode !== expectedStripeLivemode()) {
+    return 'This checkout session was paid in the wrong Stripe mode for this deployment.'
   }
   if ((session.currency || '').toLowerCase() !== PRO_PRICE_CURRENCY) {
     return 'Paid currency does not match the Pro price.'

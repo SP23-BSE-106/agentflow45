@@ -38,7 +38,7 @@ export default function AnalyticsCharts({
       <section className="lg:col-span-2">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold">Workflow size by agent</h2>
+            <h2 className="text-base font-semibold">Steps per agent</h2>
             <p className="text-xs text-[var(--muted)]">Counted from each saved agent.</p>
           </div>
           <div className="flex gap-2">
@@ -64,7 +64,7 @@ export default function AnalyticsCharts({
         <div className="min-h-[220px] w-full">
           {sizeRows.length === 0 ? (
             <div className="border-t border-b border-[var(--border)] py-6">
-              <p className="text-xs font-semibold">No workflows to chart yet</p>
+              <p className="text-xs font-semibold">No agents to chart yet</p>
               <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--muted)]">Create an agent and draw its flow — its steps will show up here.</p>
             </div>
           ) : (

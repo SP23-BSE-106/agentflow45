@@ -3,7 +3,7 @@
  *
  * Discord API v10 over the SDK transport: send a message to a channel,
  * read a channel, list a guild's channels, and read a guild. Auth is a
- * bot token (`discordBotToken`) sent as a Bearer token.
+ * bot token (`discordBotToken`) sent as `Authorization: Bot <token>` (Discord rejects Bearer for bot tokens) token.
  */
 
 import { z } from 'zod'
@@ -46,7 +46,7 @@ export const discordAdapter: IntegrationAdapter = {
   credentialType: 'discordBotToken',
   logo: '/integrations/discord.svg',
   category: 'Communication',
-  auth: { kind: 'token' },
+  auth: { kind: 'token', header: 'Authorization', prefix: 'Bot' },
   baseUrl: BASE_URL,
   webhooks: false,
   maxRetries: 3,
@@ -102,6 +102,7 @@ export const discordAdapter: IntegrationAdapter = {
         method: 'POST',
         url: buildUrl(BASE_URL, `/channels/${encodeURIComponent(String(data.channelId))}/messages`),
         token,
+        authPrefix: 'Bot',
         transport,
         body: { content: data.content },
         maxRetries: ctx.maxRetries ?? adapter.maxRetries,
@@ -112,6 +113,7 @@ export const discordAdapter: IntegrationAdapter = {
         method: 'GET',
         url: buildUrl(BASE_URL, `/channels/${encodeURIComponent(String(data.channelId))}`),
         token,
+        authPrefix: 'Bot',
         transport,
         maxRetries: ctx.maxRetries ?? adapter.maxRetries,
         retryBaseMs: ctx.retryBaseMs,
@@ -121,6 +123,7 @@ export const discordAdapter: IntegrationAdapter = {
         method: 'GET',
         url: buildUrl(BASE_URL, `/guilds/${encodeURIComponent(String(data.guildId))}/channels`),
         token,
+        authPrefix: 'Bot',
         transport,
         maxRetries: ctx.maxRetries ?? adapter.maxRetries,
         retryBaseMs: ctx.retryBaseMs,
@@ -131,6 +134,7 @@ export const discordAdapter: IntegrationAdapter = {
         method: 'GET',
         url: buildUrl(BASE_URL, `/guilds/${encodeURIComponent(String(data.guildId))}`),
         token,
+        authPrefix: 'Bot',
         transport,
         maxRetries: ctx.maxRetries ?? adapter.maxRetries,
         retryBaseMs: ctx.retryBaseMs,

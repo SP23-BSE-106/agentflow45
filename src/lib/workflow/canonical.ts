@@ -321,20 +321,44 @@ export function canonicalizeWorkflow(
 const BRANCH_LABELS = new Set(['true', 'false'])
 const EDGE_LABEL_PATTERN = /^(main|error|default|output\d+)$/
 
-function edgeLabelAllowed(sourceType: string, label: string | undefined): string | null {
-  if (label === undefined || label === '') return null
-  const resolved = resolveNodeType(sourceType)
+function edgeLabelAllowed(
+  sourceNode: WorkflowNode,
+  label: string | undefined,
+): string | null {
+  if (label === undefined || label.trim() === '') return null
+  const resolved = resolveNodeType(sourceNode.type)
+  const trimmed = label.trim()
   if (resolved === 'if' || resolved === 'condition') {
-    return BRANCH_LABELS.has(label)
+    // The executor compares branch labels case-insensitively
+    // (branching.ts), so validation must accept the same spellings.
+    return BRANCH_LABELS.has(trimmed.toLowerCase())
       ? null
       : `edge label "${label}" from an if/condition node must be "true" or "false".`
   }
   if (resolved === 'switch') {
-    return label === 'default' || /^output\d+$/.test(label)
+    // A switch rule may name its own output (config rules[].output);
+    // the executor routes on that name, so it is a legal label here.
+    const config = (sourceNode.config ?? {}) as Record<string, unknown>
+    const named = new Set<string>()
+    for (const key of ['rules', 'expressionRules']) {
+      const rules = config[key]
+      if (!Array.isArray(rules)) continue
+      for (const rule of rules) {
+        const output =
+          rule && typeof rule === 'object'
+            ? (rule as Record<string, unknown>).output
+            : undefined
+        if (typeof output === 'string' && output) named.add(output)
+      }
+    }
+    return trimmed === 'default' ||
+      trimmed === 'error' ||
+      /^output\d+$/.test(trimmed) ||
+      named.has(trimmed)
       ? null
-      : `edge label "${label}" from a switch node must be "default" or "outputN".`
+      : `edge label "${label}" from a switch node must be "default", "outputN", or an output named by one of its rules.`
   }
-  return EDGE_LABEL_PATTERN.test(label)
+  return EDGE_LABEL_PATTERN.test(trimmed.toLowerCase())
     ? null
     : `edge label "${label}" is not a known output (expected "main", "error", "default", or "outputN").`
 }
@@ -466,6 +490,7 @@ export function validateWorkflow(definition: unknown): WorkflowValidation {
   }
 
   const seenEdgeIds = new Set<string>()
+  const seenEdgeShapes = new Set<string>()
   const outgoing = new Map<string, string[]>()
   const incoming = new Map<string, number>()
   for (const edge of def.edges as WorkflowEdge[]) {
@@ -485,11 +510,18 @@ export function validateWorkflow(definition: unknown): WorkflowValidation {
       errors.push(`Edge "${String(edge.id ?? '')}" points at missing target node "${String(edge.target ?? '')}".`)
       continue
     }
+    const shapeKey = `${edge.source}\u0000${edge.target}\u0000${String(edge.label ?? '').trim().toLowerCase()}`
+    if (seenEdgeShapes.has(shapeKey)) {
+      errors.push(
+        `Duplicate edge from "${edge.source}" to "${edge.target}"${edge.label ? ` labelled "${edge.label}"` : ''}.`,
+      )
+    }
+    seenEdgeShapes.add(shapeKey)
     if (edge.source === edge.target) {
       errors.push(`Edge "${String(edge.id ?? '')}" connects node "${edge.source}" to itself.`)
       continue
     }
-    const labelError = edgeLabelAllowed(byId.get(edge.source)!.type, edge.label)
+    const labelError = edgeLabelAllowed(byId.get(edge.source)!, edge.label)
     if (labelError) errors.push(`Edge "${String(edge.id ?? '')}": ${labelError}`)
     const list = outgoing.get(edge.source) ?? []
     list.push(edge.target)

@@ -156,7 +156,7 @@ export function summarizeByAgent(rows: AnalyticsRunRow[]): AgentRunStats[] {
     const totals = summarizeRuns(list)
     out.push({
       agentId: key === '' ? null : key,
-      agentName: list[0]?.agentName ?? null,
+      agentName: list.find((row) => row.agentName)?.agentName ?? null,
       total: totals.execTotal,
       succeeded: totals.succeeded,
       failed: totals.failed,

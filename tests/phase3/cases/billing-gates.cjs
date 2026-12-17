@@ -4,8 +4,6 @@
  * - run start (/api/execute): Free at 100 runs/month gets 403 + the
  *   plain-words reason; under the limit the run starts and is metered;
  *   a run that never starts (unknown agent) is never metered.
- * - team seat add (/api/teams/:id/members): a Free owner (1 seat, just
- *   the owner) gets 403; a Pro owner adds and the seat is metered.
  * - KB document add (/api/rag/upload): Free at 25 documents gets 403;
  *   under the limit the gate passes (the upload then fails on its own
  *   file validation, proving the gate — not the upload — let it through).
@@ -22,7 +20,6 @@ const dbFake = require('../fakes/db.cjs')
 const jwtFake = require('../fakes/jwt.cjs')
 
 const executeRoute = require('@/app/api/execute/handler')
-const teams = require('@/app/api/teams/handler')
 const upload = require('@/app/api/rag/upload/handler')
 const { recordUsage } = require('@/lib/billing/metering')
 
@@ -78,21 +75,6 @@ function callExecute(body, ip) {
       body,
     }),
   )
-}
-
-function callTeams(method, segments, body) {
-  const path = segments.length === 0 ? '' : `/${segments.join('/')}`
-  return teams[method](req(`http://test/api/teams${path}`, { method, body }), {
-    params: Promise.resolve({ path: segments }),
-  })
-}
-
-async function createTeamAsA() {
-  asUserA()
-  const res = await callTeams('POST', [], { name: 'Gate Team' })
-  const body = await readJson(res)
-  assert.strictEqual(res.status, 201, `create team: ${JSON.stringify(body)}`)
-  return body
 }
 
 // ── Run gate ─────────────────────────────────────────────────────────
@@ -152,47 +134,6 @@ test('billing gates: a run that never starts (unknown agent) is not metered', as
 })
 
 // ── Seat gate ────────────────────────────────────────────────────────
-
-test('billing gates: Free owner at the 1-seat limit cannot add a team member', async () => {
-  asUserA()
-  await seedUser(USER_A, FREE)
-  await seedUser(USER_B)
-  const team = await createTeamAsA()
-  const res = await callTeams('POST', [team._id, 'members'], { userId: USER_B })
-  const body = await readJson(res)
-  assert.strictEqual(res.status, 403, JSON.stringify(body))
-  assert.ok(
-    body.error.includes('1 of 1 team seats'),
-    `refusal must name the limit: ${JSON.stringify(body)}`,
-  )
-  assert.strictEqual(
-    await dbFake.__db.collection('team_memberships').countDocuments({ teamId: team._id }),
-    1,
-    'only the owner row may exist after a refused add',
-  )
-  assert.strictEqual(
-    await dbFake.__db.collection('usage_records').countDocuments({ userId: USER_A, kind: 'seat_add' }),
-    0,
-    'a refused seat must not be metered',
-  )
-})
-
-test('billing gates: Pro owner adds a member and the seat is metered', async () => {
-  asUserA()
-  await seedUser(USER_A, PRO)
-  await seedUser(USER_B)
-  const team = await createTeamAsA()
-  const res = await callTeams('POST', [team._id, 'members'], { userId: USER_B })
-  const body = await readJson(res)
-  assert.strictEqual(res.status, 201, JSON.stringify(body))
-  assert.strictEqual(
-    await dbFake.__db.collection('usage_records').countDocuments({ userId: USER_A, kind: 'seat_add' }),
-    1,
-    'an added seat must be metered exactly once',
-  )
-})
-
-// ── KB-document gate ─────────────────────────────────────────────────
 
 test('billing gates: Free user at 25 KB documents cannot upload', async () => {
   asUserA()

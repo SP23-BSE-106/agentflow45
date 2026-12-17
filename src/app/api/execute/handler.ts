@@ -7,6 +7,7 @@ import { getClientIp } from '@/lib/rateLimit'
 import { isCrossOriginRequest } from '@/lib/originCheck'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
 import { getOptionalAuth, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { isDbError, isServerConfigError, logError } from '@/lib/api/errors'
 import { parseAgentKey, type ByokKey } from '@/lib/byok'
 import { MAX_INPUT_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
 import { getDb } from '@/lib/mongo/mongo'
@@ -20,9 +21,15 @@ import { getMonthlyUsage, recordUsage } from '@/lib/billing/metering'
 import type { SubscriptionLike } from '@/lib/payments'
 import { executeWorkflow } from '@/lib/workflow/executor'
 import { validateGuestWorkflow } from '@/lib/workflow/guestValidation'
-import { parseTopK } from '@/lib/rag/grounding'
+import { hasUsableTopK, parseTopK } from '@/lib/rag/grounding'
 import type { HistoryTurn } from '@/lib/workflow/nodeRunner'
 import { createEventStreamResponse } from '@/lib/workflow/executeStream'
+import {
+  deploymentAnswerText,
+  sanitizeTraceForDeployment,
+  sanitizeTraceStepForDeployment,
+  stripSourceMarkers,
+} from '@/lib/workflow/sourceVisibility'
 
 // The model call below can take most of half a minute on a cold provider; the
 // route has to declare the budget or Vercel cuts the function off first.
@@ -53,6 +60,7 @@ async function authenticate(request: NextRequest): Promise<AuthContext | { error
 
     const rawKey = header.slice(7).trim()
     if (!rawKey) return { error: 'Empty bearer token.', status: 400 }
+    if (rawKey.length > 512) return { error: 'Invalid API key.', status: 401 }
 
     const keyHash = crypto.createHash('sha256').update(rawKey).digest('hex')
     const db = await getDb()
@@ -82,7 +90,14 @@ async function authenticate(request: NextRequest): Promise<AuthContext | { error
   try {
     const payload = await verifyJwtSession(token)
     return { db: await getDb(), userId: String(payload.sub), keyId: null, keyAgentId: null }
-  } catch {
+  } catch (error) {
+    // DB/config fault is a plain 503, not "log in again" (merge round).
+    if (isDbError(error) || isServerConfigError(error)) {
+      return {
+        error: 'The database is not available right now. Try again in a moment.',
+        status: 503,
+      }
+    }
     return { error: GUEST_LOGIN_REQUIRED, status: 401 }
   }
 }
@@ -99,6 +114,8 @@ async function runGuest(body: Record<string, unknown>): Promise<NextResponse> {
   // An expired session must be told to log in again, never silently
   // downgraded to a guest run.
   const optional = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (optional instanceof NextResponse) return optional
   if (optional === 'invalid') {
     return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
   }
@@ -142,7 +159,7 @@ async function runGuest(body: Record<string, unknown>): Promise<NextResponse> {
     typeof (body.workflow as Record<string, unknown>)?.name === 'string' &&
     ((body.workflow as Record<string, unknown>).name as string).trim()
       ? ((body.workflow as Record<string, unknown>).name as string).trim()
-      : 'Guest workflow'
+      : 'Guest agent'
 
   let result
   try {
@@ -156,7 +173,7 @@ async function runGuest(body: Record<string, unknown>): Promise<NextResponse> {
     // server-side instead. The run's own step errors still reach the
     // caller through the result trace below — those are the owner's own
     // workflow diagnostics, not infra internals.
-    console.error('[execute] guest run failed:', error)
+    logError('[execute] guest run failed:', error)
     return NextResponse.json({ error: 'Execution failed. Please try again.' }, { status: 500 })
   }
 
@@ -168,6 +185,9 @@ async function runGuest(body: Record<string, unknown>): Promise<NextResponse> {
     output: result.output,
     model: result.model,
     provider: result.provider,
+    // Sources by mode: a guest run is the Testing Sandbox with the
+    // visitor's own browser-held workflow (no files, no account) —
+    // sandbox rules apply and sources/trace ride along.
     sources: result.sources,
     trace: result.trace,
     deployed: false,
@@ -211,13 +231,25 @@ type SignedInExecuteContext = {
    * never the live snapshot, and its row is labelled Test.
    */
   test: boolean
+  /** Sandbox detach (test runs only): read no files this run. */
+  filesDetached: boolean
 }
 
 /** Meter one started run (best-effort — a metering failure never fails the run). */
-function meterRunStart(db: Db, userId: string): void {
-  recordUsage(db, { userId, kind: 'run' }).catch((error) =>
-    console.error('[execute] usage metering failed:', error),
-  )
+const METERING_WARNING =
+  'This run happened, but recording it against your monthly usage failed. Your usage count may be lower than the runs you actually made.'
+
+async function meterRunStart(db: Db, userId: string): Promise<boolean> {
+  try {
+    await recordUsage(db, { userId, kind: 'run' })
+    return true
+  } catch (error) {
+    // Visible, not swallowed (merge round): scrubbed log here, and
+    // the caller adds METERING_WARNING to the response. The run
+    // itself still stands — metering never fails a started run.
+    logError('execute usage metering', error)
+    return false
+  }
 }
 
 /**
@@ -242,7 +274,23 @@ async function prepareExecute(
   }
   const ip = getClientIp(request)
   const body = await request.json().catch(() => null)
-  if (!body) return { error: NextResponse.json({ error: 'Invalid request body' }, { status: 400 }) }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: NextResponse.json({ error: 'Invalid request body' }, { status: 400 }) }
+  }
+  // Lane D: wrong-typed flags were silently treated as false/absent —
+  // a dropped idempotencyKey can duplicate a run, a dropped test flag
+  // runs the live agent instead of the draft. Refuse them plainly.
+  for (const flag of ['test', 'opening', 'async', 'filesDetached'] as const) {
+    if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
+      return { error: NextResponse.json({ error: `${flag} must be true or false.` }, { status: 400 }) }
+    }
+  }
+  if (
+    body.idempotencyKey !== undefined &&
+    (typeof body.idempotencyKey !== 'string' || body.idempotencyKey.length > 128)
+  ) {
+    return { error: NextResponse.json({ error: 'idempotencyKey must be a short string.' }, { status: 400 }) }
+  }
 
   // A guest run carries a client-supplied workflow and no agentId. When
   // both are present the agentId wins and the workflow is ignored.
@@ -256,6 +304,24 @@ async function prepareExecute(
       { error: 'Too many requests', retryAfterMs: rl.retryAfterMs },
       { status: 429 },
     ) }
+  }
+  if (isGuestRun) {
+    // Guest runs spend shared provider quota and were capped only
+    // per minute (10/min = 14,400/day). A daily bucket is the real
+    // cap (merge round): 200 guest runs a day per IP bucket.
+    const daily = await rateLimit(`execute-guest-day:${ip}`, {
+      windowMs: 24 * 60 * 60 * 1000,
+      max: 200,
+    })
+    if (!daily.ok) {
+      return { error: NextResponse.json(
+        {
+          error: 'Guest runs have reached today\'s limit from this address. Log in to keep running your agents.',
+          retryAfterMs: daily.retryAfterMs,
+        },
+        { status: 429 },
+      ) }
+    }
   }
 
   if (isGuestRun) {
@@ -334,7 +400,7 @@ async function prepareExecute(
   // H18: one topK source of truth — parseTopK (1..50) everywhere. The old
   // 10-cap here disagreed with rag/query and the RAG node (both 50), so the
   // same question + topK=50 retrieved 10 sources here and 22 there.
-  const requestedTopK = Number.isFinite(Number(topK)) ? parseTopK(topK) : null
+  const requestedTopK = hasUsableTopK(topK) ? parseTopK(topK) : null
   let effectiveTopK = requestedTopK
   if (effectiveTopK === null) {
     effectiveTopK = parseTopK(workspaceSettings?.defaults?.topK, 3)
@@ -347,7 +413,7 @@ async function prepareExecute(
     const err = lengthError('input', MAX_INPUT_CHARS)
     return { error: NextResponse.json({ error: err.error }, { status: err.status }) }
   }
-  if (!agentId || !ObjectId.isValid(agentId)) {
+  if (typeof agentId !== 'string' || !ObjectId.isValid(agentId)) {
     return { error: NextResponse.json({ error: 'agentId must be a valid agent id' }, { status: 400 }) }
   }
 
@@ -437,20 +503,36 @@ async function prepareExecute(
       agentDoc,
       body,
       test: isTestRun,
+      filesDetached: isTestRun && body.filesDetached === true,
     },
   }
 }
 
 /**
  * The single-POST result payload (G6a): the 502 body for a failed run
- * and the 200 body for a successful one, byte-identical to what POST
- * has always returned. The stream endpoint sends this same payload as
+ * and the 200 body for a successful one. A test (sandbox) payload is
+ * what POST has always returned; a deployment payload is shaped by
+ * the sources-by-mode rule below. The stream endpoint sends this same payload as
  * the `run-done` event's `result`, so the two paths cannot drift apart.
  */
 function buildExecutePayload(
   result: RunWorkflowResult,
   test = false,
 ): { status: number; body: Record<string, unknown> } {
+  // Sources by mode: a test run is the Testing Sandbox / builder draft
+  // test — sources, citations and the full trace ride along for the
+  // owner. Every other call is deployment mode (published agent chat,
+  // API key, widget): the payload carries NO source fields at all and
+  // the answer text is scrubbed of Source: markers, document names
+  // and chunk refs server-side. The owner's run record keeps it all.
+  const deployment = !test
+  const output = deployment ? deploymentAnswerText(result.output, result.sources) : result.output
+  const trace = deployment
+    ? sanitizeTraceForDeployment(result.trace as Array<Record<string, unknown>> | undefined, result.sources)
+    : result.trace
+  const sourceFields = deployment
+    ? {}
+    : { sources: result.sources, grounded: result.grounded }
   if (!result.ok) {
     // A failed node or a dead provider is a failure, not a 200 with a
     // partial answer.
@@ -460,13 +542,12 @@ function buildExecutePayload(
         executed: false,
         agentId: result.agentId,
         agentName: result.agentName,
-        output: result.output,
+        output,
         model: result.model,
         provider: result.provider,
-        sources: result.sources,
-        trace: result.trace,
+        ...sourceFields,
+        trace,
         deployed: result.deployed,
-        grounded: result.grounded,
         error: result.error ?? 'Execution failed',
         failures: result.failures,
         executedAt: new Date().toISOString(),
@@ -482,21 +563,23 @@ function buildExecutePayload(
       executed: true,
       agentId: result.agentId,
       agentName: result.agentName,
-      output: result.output,
+      output,
       model: result.model,
       provider: result.provider,
-      sources: result.sources,
-      trace: result.trace,
+      ...sourceFields,
+      trace,
       deployed: result.deployed,
-      grounded: result.grounded,
       // Support workflow (interface 1): the opening call returns its
       // greeting with `opening: true` and the suggested questions.
       ...(result.opening ? { opening: true } : {}),
       ...(result.suggestions !== undefined ? { suggestions: result.suggestions } : {}),
       // Agent-identity A4(b): partial-success warnings ride along on a
       // 200 so the caller can show which steps failed or were skipped
-      // while the answer still stands.
-      ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+      // while the answer still stands. Deployment warnings are
+      // marker-scrubbed like the answer.
+      ...(result.warnings?.length
+        ? { warnings: deployment ? result.warnings.map((w) => stripSourceMarkers(w, result.sources)) : result.warnings }
+        : {}),
       executedAt: new Date().toISOString(),
       // One-click deployment (Lane A, D4): the run was a draft test —
       // the live snapshot was untouched.
@@ -529,7 +612,7 @@ export async function POST(request: NextRequest) {
     if ('error' in prepared) return prepared.error
     if (prepared.guest) return runGuest(prepared.body)
 
-    const { db, userId, agentId, input, effectiveTopK, history, opening, callerKey, body, test } = prepared.ctx
+    const { db, userId, agentId, input, effectiveTopK, history, opening, callerKey, body, test, filesDetached } = prepared.ctx
 
     // AF-013/014: durable execution. `async: true` enqueues the run
     // instead of executing it inline: the request ends with a 202 and
@@ -556,29 +639,53 @@ export async function POST(request: NextRequest) {
           { status: 400 },
         )
       }
-      const job = await enqueueRun(
-        {
-          userId,
-          agentId,
-          engine: 'runWorkflow',
-          input: typeof input === 'string' ? input.trim() : '',
-          topK: effectiveTopK,
-          history,
-          opening,
-          ...(typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
-            ? { idempotencyKey: body.idempotencyKey.trim() }
-            : {}),
-        },
-        db,
-      )
-      meterRunStart(db, userId)
+      let job
+      try {
+        job = await enqueueRun(
+          {
+            userId,
+            agentId,
+            engine: 'runWorkflow',
+            input: typeof input === 'string' ? input.trim() : '',
+            topK: effectiveTopK,
+            history,
+            opening,
+            ...(typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+              ? { idempotencyKey: body.idempotencyKey.trim() }
+              : {}),
+          },
+          db,
+        )
+      } catch (error) {
+        const status = (error as { status?: number }).status
+        if (status === 409) {
+          return NextResponse.json(
+            { error: error instanceof Error ? error.message : 'Idempotency key conflict.' },
+            { status: 409 },
+          )
+        }
+        throw error
+      }
+      // An idempotent re-send returns the existing job: meter only a
+      // genuinely new run, and report the job's REAL status — a done
+      // or dead job must not be reported as freshly queued.
+      const metered = job.deduplicated ? true : await meterRunStart(db, userId)
+      const jobStatus = job.status
       return NextResponse.json(
-        { queued: true, jobId: String(job._id), runId: null, status: 'queued' },
-        { status: 202 },
+        {
+          queued: jobStatus === 'queued' || jobStatus === 'leased',
+          jobId: String(job._id),
+          runId: job.result?.runId ?? job.runId ?? null,
+          status: jobStatus,
+          ...(job.deduplicated ? { deduplicated: true } : {}),
+          ...(!metered ? { meteringWarning: METERING_WARNING } : {}),
+        },
+        { status: jobStatus === 'queued' || jobStatus === 'leased' ? 202 : 200 },
       )
     }
 
     let result
+    let metered = true
     try {
       result = await runWorkflow({
         db,
@@ -590,29 +697,35 @@ export async function POST(request: NextRequest) {
         opening,
         ...(callerKey ? { agentKey: callerKey } : {}),
         ...(test ? { test: true } : {}),
+        ...(filesDetached ? { filesDetached: true } : {}),
       })
       // The run started (it may still have failed at a step — that is a
       // started run, and it counts).
-      meterRunStart(db, userId)
+      metered = await meterRunStart(db, userId)
     } catch (error) {
-      const status = (error as { status?: number }).status ?? 500
-      // 4xx failures are deliberate, safe messages (e.g. agent not found);
-      // 5xx failures are infra detail — generic client-side, logged here.
-      if (status < 500) {
+      // Only a deliberate 4xx refusal echoes its plain message (e.g.
+      // agent not found). Anything else — 5xx infra detail, or a
+      // thrown status outside 400-499 such as 200 — is a generic 500,
+      // never a 200-with-error (merge round; orchestrate pattern).
+      const status = (error as { status?: unknown }).status
+      if (typeof status === 'number' && status >= 400 && status < 500) {
         const message = error instanceof Error ? error.message : 'Execution failed'
         return NextResponse.json({ error: message }, { status })
       }
-      console.error('[execute] run failed:', error)
-      return NextResponse.json({ error: 'Execution failed. Please try again.' }, { status })
+      logError('[execute] run failed:', error)
+      return NextResponse.json({ error: 'Execution failed. Please try again.' }, { status: 500 })
     }
 
     // The status and payload live in buildExecutePayload (shared with
     // the stream endpoint) — a failed node or a dead provider is a
     // failure, not a 200 with a partial answer.
     const payload = buildExecutePayload(result, test)
-    return NextResponse.json(payload.body, { status: payload.status })
+    return NextResponse.json(
+      { ...payload.body, ...(!metered ? { meteringWarning: METERING_WARNING } : {}) },
+      { status: payload.status },
+    )
   } catch (error) {
-    console.error('[execute] failed:', error)
+    logError('[execute] failed:', error)
     return NextResponse.json({ error: 'Execution failed' }, { status: 500 })
   }
 }
@@ -647,11 +760,11 @@ export async function stream(request: NextRequest): Promise<Response> {
     if ('error' in prepared) return prepared.error
     if (prepared.guest) {
       return NextResponse.json(
-        { error: 'Live streaming is available for signed-in agent runs. Send the workflow with a single POST instead.' },
+        { error: 'Live streaming is available for signed-in agent runs. Send the agent with a single POST instead.' },
         { status: 400 },
       )
     }
-    const { db, userId, agentId, input, effectiveTopK, history, opening, callerKey, agentDoc, body, test } = prepared.ctx
+    const { db, userId, agentId, input, effectiveTopK, history, opening, callerKey, agentDoc, body, test, filesDetached } = prepared.ctx
 
     if (!agentDoc) {
       return NextResponse.json({ error: 'Agent not found' }, { status: 404 })
@@ -666,6 +779,7 @@ export async function stream(request: NextRequest): Promise<Response> {
 
     return createEventStreamResponse(async (send) => {
       let result
+      let metered = true
       try {
         result = await runWorkflow({
           db,
@@ -677,31 +791,46 @@ export async function stream(request: NextRequest): Promise<Response> {
           opening,
           ...(callerKey ? { agentKey: callerKey } : {}),
           ...(test ? { test: true } : {}),
+          ...(filesDetached ? { filesDetached: true } : {}),
           // Live per-step stream: each step emits step-started, then
-          // step-done / step-failed, as it runs.
-          onStep: send,
+          // step-done / step-failed, as it runs. Deployment mode
+          // sanitizes each step the same way the final payload is
+          // shaped — no citation check or retrieval detail streams
+          // to an end user; a sandbox test stream keeps it all.
+          onStep: test
+            ? send
+            : (event) =>
+                send(
+                  event.type === 'step-done' || event.type === 'step-failed'
+                    ? { ...event, step: sanitizeTraceStepForDeployment(event.step as unknown as Record<string, unknown>) as typeof event.step }
+                    : event,
+                ),
         })
         // The run started (it may still have failed at a step — that is
         // a started run, and it counts) — same metering point as POST.
-        meterRunStart(db, userId)
+        metered = await meterRunStart(db, userId)
       } catch (error) {
-        const status = (error as { status?: number }).status ?? 500
-        // Same mapping as POST: 4xx failures are deliberate, safe
-        // messages; 5xx failures are infra detail — generic
-        // client-side, logged here. The outcome rides the run-done
-        // event, not the transport status.
-        if (status < 500) {
+        // Same mapping as POST: only a deliberate 4xx refusal echoes
+        // its plain message; anything else (incl. a thrown 200) is a
+        // generic 500 outcome. The outcome rides the run-done event,
+        // not the transport status.
+        const status = (error as { status?: unknown }).status
+        if (typeof status === 'number' && status >= 400 && status < 500) {
           const message = error instanceof Error ? error.message : 'Execution failed'
           return { status, result: { executed: false, error: message } }
         }
-        console.error('[execute] run failed:', error)
+        logError('[execute] run failed:', error)
         return { status: 500, result: { executed: false, error: 'Execution failed. Please try again.' } }
       }
       const payload = buildExecutePayload(result, test)
-      return { status: payload.status, runId: result.runId, result: payload.body }
+      return {
+        status: payload.status,
+        runId: result.runId,
+        result: { ...payload.body, ...(!metered ? { meteringWarning: METERING_WARNING } : {}) },
+      }
     })
   } catch (error) {
-    console.error('[execute-stream] failed:', error)
+    logError('[execute-stream] failed:', error)
     return NextResponse.json({ error: 'Execution failed' }, { status: 500 })
   }
 }

@@ -17,6 +17,7 @@ import { useRouter } from 'next/navigation'
 import { Download, LayoutTemplate, Search } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import CredentialPrompt from '@/components/credentials/CredentialPrompt'
+import { linkCredentialToWorkflow } from '@/lib/credentials/linkSaved'
 import { CREDENTIAL_TYPES } from '@/lib/credentials/types'
 import type { PublicTemplate } from '@/lib/templates/types'
 
@@ -85,16 +86,21 @@ export default function TemplateBrowser() {
     return Array.isArray(body.templates) ? body.templates : []
   }
 
+  const loadSeqRef = React.useRef(0)
   const load = React.useCallback(async (search: string, cat: string) => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError(null)
     try {
-      setTemplates(await fetchTemplates(search, cat))
+      const rows = await fetchTemplates(search, cat)
+      if (seq !== loadSeqRef.current) return // a newer filter won
+      setTemplates(rows)
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       setError(err instanceof Error ? err.message : 'Could not load templates.')
       setTemplates([])
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [])
 
@@ -116,10 +122,18 @@ export default function TemplateBrowser() {
     }
   }, [])
 
-  const categories = React.useMemo(() => {
-    const set = new Set<string>(templates.map((t) => t.category))
-    return ['All', ...Array.from(set).sort((a, b) => a.localeCompare(b))]
+  // Categories accumulate across loads: deriving them from the
+  // currently filtered list collapsed the dropdown to the selected
+  // category, so switching straight to another category was impossible.
+  const [knownCategories, setKnownCategories] = React.useState<string[]>([])
+  React.useEffect(() => {
+    setKnownCategories((prev) => {
+      const set = new Set(prev)
+      for (const t of templates) set.add(t.category)
+      return Array.from(set).sort((a, b) => a.localeCompare(b))
+    })
   }, [templates])
+  const categories = ['All', ...knownCategories]
 
   function applyFilters() {
     setInstalled(null)
@@ -146,6 +160,9 @@ export default function TemplateBrowser() {
       const body = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(typeof body.error === 'string' ? body.error : 'Install failed.')
       setInstalled(body as InstallResult)
+      setTemplates((prev) =>
+        prev.map((t) => (t.id === template.id ? { ...t, installs: t.installs + 1 } : t)),
+      )
       setMissingNow(Array.isArray(body.missingCredentials) ? body.missingCredentials : [])
       setCredentialsSkipped(false)
     } catch (err) {
@@ -245,15 +262,50 @@ export default function TemplateBrowser() {
         <div className="border border-[var(--border)] rounded p-4">
           <CredentialPrompt
             missing={missingNow}
-            onSaved={(type) => setMissingNow((prev) => prev.filter((t) => t !== type))}
+            onSaved={(entry, credentialId) => {
+              setMissingNow((prev) => prev.filter((t) => t !== entry))
+              // The installed agent already exists on the server: link
+              // the saved connection into its steps and save that, or
+              // an older connection of the same type leaves the steps
+              // with no connection picked at run time.
+              if (!credentialId || !installed?.workflow) return
+              const linked = linkCredentialToWorkflow(
+                installed.workflow as never,
+                entry,
+                credentialId,
+              )
+              if (linked.linkedCount === 0) return
+              const nextWorkflow = linked.workflow as typeof installed.workflow
+              setInstalled((prev) => (prev ? { ...prev, workflow: nextWorkflow } : prev))
+              void fetch(`/api/agents/${encodeURIComponent(installed.agentId)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ workflow: nextWorkflow }),
+              })
+                .then(async (res) => {
+                  if (!res.ok) {
+                    const body = await res.json().catch(() => ({}))
+                    setInstallError(
+                      typeof body.error === 'string' && body.error
+                        ? body.error
+                        : 'The connection was saved, but linking it into this agent failed. Open the agent in the builder and pick the connection on its steps.',
+                    )
+                  }
+                })
+                .catch(() => {
+                  setInstallError(
+                    'The connection was saved, but linking it into this agent failed. Open the agent in the builder and pick the connection on its steps.',
+                  )
+                })
+            }}
             onSkip={() => setCredentialsSkipped(true)}
           />
         </div>
       )}
       {installed && credentialsSkipped && missingNow.length > 0 && (
         <p className="text-xs text-[var(--warn)] leading-relaxed" role="alert">
-          This agent can&apos;t run yet — it still needs its connections. Add them in Settings →
-          Credentials before running, or those steps will fail.
+          This agent can&apos;t run yet — it still needs its connections. Add them on the Credentials page
+          before running, or those steps will fail.
         </p>
       )}
       {installError && <p className="text-xs text-[var(--danger,red)]" role="alert">{installError}</p>}
@@ -304,7 +356,7 @@ export default function TemplateBrowser() {
           ))}
           {templates.length === 0 && (
             <div className="py-12 text-center text-xs text-muted border-b border-[var(--border)]">
-              Nothing matched. Try a different word, or clear the filters above.
+              {error ? 'Templates could not be loaded — refresh the page to try again.' : 'Nothing matched. Try a different word, or clear the filters above.'}
             </div>
           )}
         </div>

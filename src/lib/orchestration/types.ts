@@ -10,8 +10,9 @@ import type { Agent } from '@/lib/mongo/agent'
 import type { AgentMessage } from '@/lib/mongo/agentMessages'
 import type { SharedContext } from '@/lib/mongo/sharedContexts'
 import type { WorkflowNode } from '@/lib/mongo/workflow'
+import type { AskedAgent } from '@/lib/workflow/agentCall'
 
-export type OrchestrationMode = 'sequential' | 'parallel' | 'supervisor' | 'team' | 'chat'
+export type OrchestrationMode = 'sequential' | 'parallel'
 
 export type OrchestrationRequest = {
   /** Agent that owns the workflow graph to execute. */
@@ -34,22 +35,6 @@ export type OrchestrationRequest = {
    * /api/execute and the RAG node all use.
    */
   topK?: number
-  /**
-   * Ask for conversational supervision: the supervisor may ask assigned
-   * agents questions and re-plan from their answers before deciding the
-   * job is done. Default false — without it the supervisor runs the old
-   * fixed plan exactly as before.
-   */
-  conversational?: boolean
-  /**
-   * Chat mode only (Job 3, Phase 2): the second agent in the chat — the
-   * first is `agentId` (the lead). Both must belong to the caller.
-   */
-  secondAgentId?: string
-  /** Chat mode only: hard turn cap for the chat (default 10). */
-  maxExchanges?: number
-  /** Chat mode only: per-chat time budget in ms (default 300_000). */
-  timeBudgetMs?: number
 }
 
 export type OrchestrationResult = {
@@ -60,12 +45,8 @@ export type OrchestrationResult = {
   tasksFailed: number
   messagesCreated: number
   durationMs: number
-  /**
-   * Chat mode only (Job 3, Phase 2, merge R5): trace-visible LLM calls
-   * across the chat's turns, as counted by runAgentChat. Only the chat
-   * branch sets it; other modes leave it unset.
-   */
-  llmCalls?: number
+  /** Surfaced notes: key failover, critic verdicts, budget clamps. */
+  warnings?: string[]
 }
 
 export type AgentExecutionContext = {
@@ -96,6 +77,15 @@ export type NodeExecutionResult = {
   skipped?: boolean
   /** Messages emitted during this node's execution. */
   messages?: Array<Omit<AgentMessage, '_id' | 'userId' | 'workflowId' | 'workflowRunId' | 'createdAt'>>
+  /** Real count of bus messages this execution created (when the
+   * message objects themselves are not carried). */
+  messagesCreated?: number
+  /** Surfaced notes: key failover, no-key fallback, critic verdicts. */
+  warnings?: string[]
+  /** Connected agents: the agent an ask step asked, with the question. */
+  askedAgent?: AskedAgent
+  /** The dispatcher's step summary (names the asked agent + question). */
+  summary?: string
 }
 
 export type ResolvedNode = {

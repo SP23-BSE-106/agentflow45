@@ -1071,14 +1071,15 @@ async function main(): Promise<void> {
     ),
     'scoping a workflow with no rag node changes nothing',
   )
-  // One rag shape: a rag node with no config gets topK 3; an explicit
-  // topK is kept; scoping then adds documentId beside it.
+  // One rag shape: a rag node with no config gets NO stamped topK (it
+  // inherits the workspace setting at runtime); an explicit topK is
+  // kept; scoping then adds documentId beside it.
   const bareRag = testWorkflow(['trigger', 'rag', 'llm', 'output'])
   delete (bareRag.nodes.find((n) => n.type === 'rag') as { config?: unknown }).config
   ensureRagDefaults(bareRag)
   check(
-    (bareRag.nodes.find((n) => n.type === 'rag')?.config as Record<string, unknown> | undefined)?.topK === 3,
-    'a rag node with no config gets topK 3',
+    (bareRag.nodes.find((n) => n.type === 'rag')?.config as Record<string, unknown> | undefined)?.topK === undefined,
+    'a rag node with no config inherits topK (nothing stamped)',
   )
   const keptTopK = testWorkflow(['trigger', 'rag', 'llm', 'output'])
   ;(keptTopK.nodes.find((n) => n.type === 'rag') as { config: Record<string, unknown> }).config = { topK: 5 }
@@ -1091,8 +1092,8 @@ async function main(): Promise<void> {
   check(
     JSON.stringify(
       (scopedWithDefaults.nodes.find((n) => n.type === 'rag')?.config as Record<string, unknown> | undefined),
-    ) === JSON.stringify({ topK: 3, documentId: 'aaaaaaaaaaaaaaaaaaaaaaaa' }),
-    'a scoped rag node is exactly {topK: 3, documentId}',
+    ) === JSON.stringify({ documentId: 'aaaaaaaaaaaaaaaaaaaaaaaa' }),
+    'a scoped rag node is exactly {documentId} (topK inherited)',
   )
   // One-retry behaviour, with a stubbed generate attempt standing in for
   // the model call (the handler's attempt calls chatCompletion, not raw
@@ -1314,8 +1315,8 @@ async function main(): Promise<void> {
     plannedRag.length === 1 &&
       plannedRag[0].kind === 'add-node' &&
       JSON.stringify((plannedRag[0].node.data as Record<string, unknown>).config) ===
-        JSON.stringify({ topK: 3 }),
-    'planAddNode gives a files step config { topK: 3 } — the generate path shape, not a bare node',
+        JSON.stringify({}),
+    'planAddNode gives a files step config {} (topK inherited) — the generate path shape, not a bare node',
   )
   const plannedLlm = planAddNode({ nodes: [], edges: [] }, { type: 'LLM Node' })
   check(
@@ -1334,8 +1335,8 @@ async function main(): Promise<void> {
       filesCreated !== null &&
       (filesCreated.data as Record<string, unknown>).type === 'RAG Node' &&
       JSON.stringify((filesCreated.data as Record<string, unknown>).config) ===
-        JSON.stringify({ topK: 3 }),
-    '"add a files step after the start" adds a linked rag node (config { topK: 3 }) wired after the start',
+        JSON.stringify({}),
+    '"add a files step after the start" adds a linked rag node (config {}, topK inherited) wired after the start',
   )
   check(
     /uploaded files/.test(filesStep.reply) && /RAG page/.test(filesStep.reply),
@@ -2059,8 +2060,8 @@ async function main(): Promise<void> {
   check(laneEPage !== null, 'Lane E: workflow-builder/page.tsx must be readable')
   if (laneEPage) {
     check(
-      laneEPage.includes('{ group: "team"'),
-      'Lane E M20: REGISTRY_GROUP_ORDER must include the team group',
+      laneEPage.includes('{ group: "agent"'),
+      'Lane E M20: REGISTRY_GROUP_ORDER must include the connected-agents group',
     )
     check(
       laneEPage.includes('graphLevelRef.current.pinData') &&
@@ -2069,16 +2070,15 @@ async function main(): Promise<void> {
       'Lane E M13: buildWorkflowPayload must re-emit pinData/variables/errorWorkflowId',
     )
     check(
-      laneEPage.includes('TeammatePickerField') &&
-        laneEPage.includes('selectedRegistryDesc.name === "ask" && prop.name === "to"'),
-      'Lane E M18: the Ask panel must render a teammate picker for `to`',
+      laneEPage.includes('AgentPickerField') &&
+        laneEPage.includes('selectedRegistryDesc.name === "executeWorkflow" && prop.name === "workflowId"'),
+      'Lane E M18: the Ask another agent panel must render an agent picker for `workflowId`',
     )
   }
 
   // Lane F (step-data-access M15 follow-up): every direct chatCompletion
-  // call in the supervisor, team loop, and critic/retry paths passes the
-  // run's key (agentKey) — a stored-key-only run must answer at every
-  // Ask/teammate step, not just at LLM nodes. Pure source check, no DB:
+  // call in the critic/retry path passes the run's key (agentKey) — a
+  // stored-key-only run must answer at every step. Pure source check:
   // the behavioural proof lives in tests/phase3/cases/step-m15-followup.cjs.
   {
     const fs = await import('node:fs')
@@ -2089,7 +2089,7 @@ async function main(): Promise<void> {
     )
     const fromCwd = path.resolve('src/lib/orchestration')
     const orchDir = fs.existsSync(fromCompiled) ? fromCompiled : fromCwd
-    for (const file of ['supervisor.ts', 'teamLoop.ts', 'evaluator.ts']) {
+    for (const file of ['evaluator.ts']) {
       const src = fs.readFileSync(path.join(orchDir, file), 'utf8')
       const sites = src.split('chatCompletion({').slice(1)
       check(
@@ -2104,9 +2104,8 @@ async function main(): Promise<void> {
       }
     }
     // The shared resolver lives in resolveTeammate.ts and the projection
-    // there stays: teamAsk answers with the run's key and never reads
-    // the teammate's saved key, so the projection strips nothing the
-    // key path needs.
+    // there stays: the connected-agent call answers with the run's key
+    // and never reads the other agent's saved key.
     const resolveSrc = fs.readFileSync(
       path.join(orchDir, 'resolveTeammate.ts'),
       'utf8',
@@ -2117,7 +2116,7 @@ async function main(): Promise<void> {
     )
     check(
       resolveSrc.includes('projection: { userApiKey: 0 }'),
-      'step-m15-followup: resolveTeammate no longer strips userApiKey from the teammate load',
+      'step-m15-followup: resolveTeammate no longer strips userApiKey from the agent load',
     )
   }
 

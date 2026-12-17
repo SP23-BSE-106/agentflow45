@@ -244,9 +244,18 @@ test('M19: a guest workflow naming tool/memory is refused honestly', () => {
 
 // ── M20: Ask-a-teammate lists under the team group ──────────────────────
 
-test('M20: ask lists under the team group', () => {
-  assert.ok(getNodeType('ask').group.includes('team'), 'ask group must include team')
-  assert.ok(listNodeTypes('team').some((d) => d.name === 'ask'), 'ask must list under team')
+test('M20: Ask another agent lists under Connected agents; legacy ask is hidden', () => {
+  assert.strictEqual(getNodeType('executeWorkflow').displayName, 'Ask another agent')
+  assert.ok(getNodeType('executeWorkflow').group.includes('agent'), 'ask group must be agent')
+  assert.ok(
+    listNodeTypes('agent').some((d) => d.name === 'executeWorkflow'),
+    'Ask another agent must list under Connected agents',
+  )
+  assert.ok(getNodeType('ask'), 'legacy ask still resolves for saved graphs')
+  assert.ok(
+    !listNodeTypes().some((d) => d.name === 'ask'),
+    'legacy ask must not list in the palette (one connected-agent step)',
+  )
 })
 
 if (require.main === module) {

@@ -50,7 +50,9 @@ import { X } from "lucide-react";
 import { connectionForNode } from "@/components/icons/app-icons";
 import { TypeIconTile } from "@/components/builder/NodeTypeIcon";
 import {
+  connectionRefusal,
   isDefinitionOnlyNode,
+  isTriggerNodeType,
   nodeConnectionLabel,
 } from "@/lib/workflow/builderCheck";
 import {
@@ -415,8 +417,9 @@ const CustomNodeComponent = ({ id, data, selected }: { id: string; data: any; se
         </span>
       </button>
 
-      {/* Top Handles */}
-      {data.type !== "Input" && (
+      {/* Top Handles — a starting step takes no incoming connection,
+          so it offers no target handle to draw one into. */}
+      {!isTriggerNodeType(data.nodeType ?? data.type) && (
         <Handle
           type="target"
           position={Position.Top}
@@ -495,6 +498,8 @@ export type WorkflowCanvasProps = {
   onEdgesChange: (next: Edge[]) => void;
   /** Clicking empty canvas clears the selection. */
   onPaneClick: () => void;
+  /** A drawn connection was refused; the reason, in plain words. */
+  onInvalidConnection?: (reason: string) => void;
   /** While a run is in flight, every connection animates dotted (C2a). */
   isRunning: boolean;
   /** Narrow (phone) canvas: zoom rail goes bottom-right. */
@@ -518,6 +523,7 @@ export default function WorkflowCanvas({
   onNodesChange,
   onEdgesChange,
   onPaneClick,
+  onInvalidConnection,
   isRunning,
   isNarrowCanvas,
   narrowFitWidth,
@@ -531,8 +537,24 @@ export default function WorkflowCanvas({
     onEdgesChange(applyEdgeChanges(changes, edges));
   };
   const handleConnect = (params: Connection) => {
+    // Refuse wiring the executor would misroute or never follow —
+    // self-loops, duplicates, wires into a starting step — and say why,
+    // instead of drawing it and failing at run time.
+    const refusal = connectionRefusal(
+      nodes as never,
+      edges as never,
+      params.source,
+      params.target,
+    );
+    if (refusal) {
+      onInvalidConnection?.(refusal);
+      return;
+    }
     onEdgesChange(addEdge(params, edges));
   };
+  const isValidConnection = (params: Connection) =>
+    connectionRefusal(nodes as never, edges as never, params.source, params.target) ===
+    null;
 
   return (
     <>
@@ -561,6 +583,7 @@ export default function WorkflowCanvas({
         onNodesChange={handleNodesChange}
         onEdgesChange={handleEdgesChange}
         onConnect={handleConnect}
+        isValidConnection={isValidConnection}
         nodeTypes={nodeTypes}
         // C2a: while a run is in flight, every connection animates as a
         // dotted line — the run is moving through the flow. Per-edge

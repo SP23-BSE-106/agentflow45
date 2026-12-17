@@ -330,7 +330,7 @@ test('suggest: opening generates grounded questions, state unchanged', async () 
   llmFake.__setText(
     'What is your refund policy?\nHow can I cancel my subscription?\nDoes AgentFlow offer a free trial?\nHow does billing work?\nWhat happens when my subscription expires?',
   )
-  const runContext = {}
+  const runContext = { documentScope: { kind: 'all' } }
   const result = await runWorkflowNode({
     node: node('s', 'Suggested Questions', 'llm', { role: 'suggest' }),
     userId: USER,
@@ -367,7 +367,7 @@ test('suggest: normal runs skip; no documents skips with the plain-words note', 
     opening: true,
   })
   assert.strictEqual(noDocs.status, 'skipped')
-  assert.ok(noDocs.summary.includes('No documents'), `summary: ${noDocs.summary}`)
+  assert.ok(noDocs.summary.includes('No files selected'), `summary: ${noDocs.summary}`)
 })
 
 // ── Condition chain: all four routes on the real executor ──────────────

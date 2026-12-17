@@ -232,7 +232,7 @@ export const DATA_DEFINITIONS: ConnectorDefinition[] = [
     category: 'Data & Storage',
     logoSlug: 'unsplash',
     credentialType: 'apiToken',
-    auth: { kind: 'token', field: 'token', placement: 'header' },
+    auth: { kind: 'token', field: 'token', placement: 'header', prefix: 'Client-ID' },
     baseUrl: 'https://api.unsplash.com',
     operations: [
       {

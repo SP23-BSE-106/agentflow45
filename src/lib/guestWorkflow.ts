@@ -184,7 +184,7 @@ export function workflowSourceFromResponse(data: { source?: unknown; _mock?: unk
  */
 export type GuestWorkflow = {
   workflow: { nodes: unknown[]; edges?: unknown[]; name?: unknown };
-  /** Display name for the workflow, if the stored copy has one. */
+  /** Display name for the agent, if the stored copy has one. */
   name: string;
 };
 
@@ -223,10 +223,19 @@ export function loadGuestWorkflow(): GuestWorkflow | null {
       ? (record.workflow as Record<string, unknown>)
       : record;
   if (!Array.isArray(graph.nodes) || graph.nodes.length === 0) return null;
+  const persona =
+    record.persona && typeof record.persona === "object" && !Array.isArray(record.persona)
+      ? (record.persona as Record<string, unknown>)
+      : null;
+  const usable = (value: unknown): string =>
+    typeof value === "string" && value.trim() && !/^untitled( draft)?( \(\d+\))?$/i.test(value.trim())
+      ? value.trim()
+      : "";
   const name =
-    (typeof record.name === "string" && record.name.trim()) ||
-    (typeof graph.name === "string" && graph.name.trim()) ||
-    "Your workflow";
+    usable(record.name) ||
+    usable(persona?.name) ||
+    usable(graph.name) ||
+    "Your agent";
   return {
     workflow: {
       nodes: graph.nodes as unknown[],

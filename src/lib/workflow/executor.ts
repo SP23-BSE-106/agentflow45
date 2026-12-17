@@ -7,6 +7,7 @@ import { stepStartedMessage } from '@/lib/workflow/executeStream'
 import { runWorkflowNode, type RunContext, type SupportClassification } from '@/lib/workflow/nodeRunner'
 import { chooseBranchEdge } from '@/lib/workflow/branching'
 import { parseTopK } from '@/lib/rag/grounding'
+import type { AgentFileScope } from '@/lib/rag/agentFileScope'
 import { validateWorkflowGraph } from '@/lib/workflow/condition'
 import { scrubPlainAnswer } from '@/lib/workflow/plainAnswer'
 import {
@@ -249,7 +250,7 @@ export async function executeWorkflow(graph: WorkflowGraph, input: string, userI
    * to DEFAULT_RETRY_POLICY (maxRetries 2) — the single reconciled
    * cap. Tests pass backoffMs 0 here to avoid sleeping.
    */
-  retryPolicy?: RetryPolicy }): Promise<ExecutionResult> {
+  retryPolicy?: RetryPolicy; /** Agent file scope for this run — suggest node reads only these files. */ documentScope?: AgentFileScope }): Promise<ExecutionResult> {
   const nodes = graph?.nodes || []
   const edges = graph?.edges || []
   const trace: TraceStep[] = []
@@ -293,7 +294,7 @@ export async function executeWorkflow(graph: WorkflowGraph, input: string, userI
   // whole walk — the classifier writes `classification`, RAG writes
   // `retrieval`, the suggest node writes `suggestions`. Fresh per run;
   // never marker text in state.
-  const runContext: RunContext = {}
+  const runContext: RunContext = { ...(options?.documentScope ? { documentScope: options.documentScope } : {}) }
   // A Condition node's verdict is control flow, not data: it decides which
   // edge is followed, but the data state passing downstream is unchanged.
   // (The old code replaced the state with 'true'/'false', so everything
@@ -325,7 +326,9 @@ export async function executeWorkflow(graph: WorkflowGraph, input: string, userI
     const start = Date.now()
     // Live per-step stream (G6a): the step starts now — the matching
     // step-done / step-failed event fires after the node returns below.
-    options?.onStep?.(stepStartedEvent({ nodeId: node.id, name: node.name, type: node.type }))
+    // A throwing stream consumer (client disconnected) must never kill
+    // the run or leave it unrecorded.
+    try { options?.onStep?.(stepStartedEvent({ nodeId: node.id, name: node.name, type: node.type })) } catch { /* stream gone */ }
     // O4(a) repair (Lane R): the agent is threaded through, so legacy LLM
     // nodes see the agent-level `model` fallback in runWorkflowNode. Keys
     // still resolve through `agentKey` only — the agent object carries
@@ -351,7 +354,7 @@ export async function executeWorkflow(graph: WorkflowGraph, input: string, userI
         attempt > 0 && retryPolicy.fallbackModel && node.type === 'llm'
           ? { ...node, config: { ...(node.config ?? {}), model: retryPolicy.fallbackModel } }
           : node
-      return runWorkflowNode({ node: nodeForAttempt, userId, input: state, originalInput: input, topK, agent: options?.agent, agentKey: options?.agentKey, agentKeys: options?.agentKeys, deadKeys: options?.deadKeys, greet: attempt === 0 && useGreet, history: options?.history, opening: options?.opening, runContext, workflowRunId: options?.workflowRunId, ...(node.type === 'executeWorkflow' && options?.agentCall ? { agentCall: options.agentCall } : {}) })
+      return runWorkflowNode({ node: nodeForAttempt, userId, input: state, originalInput: input, topK, agent: options?.agent, agentKey: options?.agentKey, agentKeys: options?.agentKeys, deadKeys: options?.deadKeys, greet: attempt === 0 && useGreet, history: options?.history, opening: options?.opening, runContext, workflowRunId: options?.workflowRunId, ...((node.type === 'executeWorkflow' || node.type === 'ask') && options?.agentCall ? { agentCall: options.agentCall } : {}) })
     }
     let result = await runNodeOnce(0)
     let attempts = 0
@@ -418,7 +421,7 @@ export async function executeWorkflow(graph: WorkflowGraph, input: string, userI
     const failuresForStep = attempts > 0 ? attemptFailures : result.failures
     const traceStep: TraceStep = { nodeId: node.id, name: node.name, type: node.type, ok: result.ok, durationMs: Date.now() - start, summary: result.summary, error: result.error, ...(nodeRole ? { role: nodeRole } : {}), ...(result.status ? { status: result.status } : {}), ...(failuresForStep && failuresForStep.length > 0 ? { failures: failuresForStep } : {}), ...(result.classification ? { classification: result.classification } : {}), ...(result.route ? { route: result.route } : {}), ...(result.suggestions ? { suggestions: result.suggestions } : {}), ...(result.askedAgent ? { askedAgent: result.askedAgent } : {}), ...(evaluation ? { evaluation } : {}), ...(result.grounded !== undefined ? { grounded: result.grounded } : {}), ...(result.citationCheck ? { citationCheck: result.citationCheck } : {}) }
     trace.push(traceStep)
-    options?.onStep?.(stepFinishedEvent(traceStep))
+    try { options?.onStep?.(stepFinishedEvent(traceStep)) } catch { /* stream gone */ }
     if (result.provider) provider = result.provider
     if (result.model) model = result.model
     if (result.sources) sources.push(...result.sources)
@@ -429,7 +432,11 @@ export async function executeWorkflow(graph: WorkflowGraph, input: string, userI
     }
 
     const nextEdges = outgoing.get(id) || []
-    if (node.type === 'condition' && nextEdges.length > 1) {
+    if (node.type === 'condition' && !result.ok) {
+      // A condition that failed to evaluate has no verdict: taking the
+      // false branch would silently run the wrong side of the graph.
+      // Neither branch runs; the failed step is already in the trace.
+    } else if (node.type === 'condition' && nextEdges.length > 1) {
       const chosen = chooseBranchEdge(nextEdges, verdicts.get(id) === 'true')
       if (chosen) queue.push(chosen.target)
     } else {

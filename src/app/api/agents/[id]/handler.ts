@@ -2,8 +2,10 @@ import { NextRequest, NextResponse } from 'next/server'
 import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
+import { releaseCapSlot } from '@/lib/billing/capClaims'
 import { MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_PROMPT_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { rethrowIfServerFault, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import {
   cleanAgentName,
   isDuplicateAgentName,
@@ -17,11 +19,12 @@ import { auditAgentLifecycle } from '@/lib/audit'
 import { saveAgentVersion } from '@/lib/agentVersionStore'
 import { encrypt } from '@/lib/crypto'
 import { validateWorkflowGraph } from '@/lib/workflow/condition'
+import { repairAskWiring } from '@/lib/workflow/graphInvariants'
 import { checkSaveFidelity, isFidelityContext } from '@/lib/workflow/saveFidelity'
 import { validateAgentFields } from '@/lib/agents/validation'
 import { getAgentGreeting } from '@/lib/agents/greeting'
 import { validateScheduleInput } from '@/lib/agents/scheduleInput'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { agentFileScopeParts } from '@/lib/rag/agentFileScope'
 
 async function getAuthenticatedUserId() {
   const token = await getSessionTokenFromCookies()
@@ -29,7 +32,10 @@ async function getAuthenticatedUserId() {
   try {
     const payload = await verifyJwtSession(token)
     return payload.sub
-  } catch {
+  } catch (error) {
+    // DB/config fault rethrows to the dispatcher's plain 503; only a
+    // genuinely invalid session reads as signed-out (merge round).
+    rethrowIfServerFault(error)
     return null
   }
 }
@@ -99,6 +105,19 @@ export async function DELETE(
   if (result.deletedCount === 0) {
     return NextResponse.json({ error: 'Not found or not authorised to delete' }, { status: 404 })
   }
+  // The deleted agent's plan slot frees up (Lane B cap claims).
+  await releaseCapSlot(db, { userId, kind: 'agent' })
+  // Deleting the agent revokes its per-agent key and test webhook and
+  // drops any waiting run — none of them may fire for a deleted agent.
+  await db.collection('personal_api_keys')
+    .deleteMany({ userId: new ObjectId(userId), agentId: new ObjectId(id) })
+    .catch(() => undefined)
+  await db.collection('webhook_registrations')
+    .deleteMany({ workflowId: id, userId })
+    .catch(() => undefined)
+  await db.collection('waiting_executions')
+    .deleteMany({ workflowId: id, userId })
+    .catch(() => undefined)
 
   await auditAgentLifecycle({ userId, action: 'agent.delete', agentId: id })
   return NextResponse.json({ success: true })
@@ -122,7 +141,26 @@ export async function PATCH(
   }
 
   const body = await request.json().catch(() => null)
-  if (!body) return NextResponse.json({ error: 'Invalid body' }, { status: 400 })
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json({ error: 'Invalid body' }, { status: 400 })
+  }
+  // Lane D: an empty PATCH used to bump workflowVersion, write a version
+  // row and report success for changing nothing.
+  if (Object.keys(body).length === 0) {
+    return NextResponse.json({ error: 'Nothing to update — send at least one field to change.' }, { status: 400 })
+  }
+  for (const field of ['name', 'description', 'prompt', 'llmProvider', 'greeting'] as const) {
+    if (body[field] !== undefined && body[field] !== null && typeof body[field] !== 'string') {
+      return NextResponse.json({ error: `${field} must be text.` }, { status: 400 })
+    }
+  }
+  // A non-string userApiKey used to silently CLEAR the stored key.
+  if (body.userApiKey !== undefined && body.userApiKey !== null && typeof body.userApiKey !== 'string') {
+    return NextResponse.json(
+      { error: 'userApiKey must be text, or null/empty to remove the stored key.' },
+      { status: 400 },
+    )
+  }
 
   // Fields this endpoint never writes are refused with a 400 that names
   // them, instead of being silently dropped (or, when one of them tripped
@@ -155,8 +193,11 @@ export async function PATCH(
     )
   }
   if ('tags' in body && body.tags !== undefined && body.tags !== null) {
-    if (!Array.isArray(body.tags) || body.tags.some((tag: unknown) => typeof tag !== 'string')) {
-      return NextResponse.json({ error: 'tags must be a list of words.' }, { status: 400 })
+    if (
+      !Array.isArray(body.tags) || body.tags.length > 20 ||
+      body.tags.some((tag: unknown) => typeof tag !== 'string' || tag.length > 40)
+    ) {
+      return NextResponse.json({ error: 'tags must be a list of at most 20 short words.' }, { status: 400 })
     }
   }
   if ('status' in body && body.status !== undefined && body.status !== null) {
@@ -189,6 +230,9 @@ export async function PATCH(
     if (workflowError) {
       return NextResponse.json({ error: workflowError }, { status: 400 })
     }
+    // Save-time invariant: an ask-another-agent step's answer must be
+    // consumed by a combine/answer step in every saved agent.
+    body.workflow = repairAskWiring(body.workflow).workflow
   }
 
   // FP1 (R5.2): save-time fidelity. A save that carries a `fidelityContext`
@@ -309,6 +353,33 @@ export async function PATCH(
     delete update.status
   }
 
+  // File-selection consistency: a draft save carrying rag steps with
+  // selection lists syncs the agent-level list to the same union, so
+  // draft graph, agent record and (at publish) deployed snapshot can
+  // never disagree — including a deliberate clear (every list empty
+  // syncs to []), which must not resurrect through the empty-list
+  // fallback in agentFileScopeParts. A graph whose rag steps carry no
+  // list at all leaves the agent-level selection untouched.
+  if ('workflow' in update) {
+    const nodes = (update.workflow as { nodes?: unknown } | null)?.nodes
+    if (Array.isArray(nodes)) {
+      const ragNodes = nodes.filter(
+        (node) => node && typeof node === 'object' && (node as { type?: unknown }).type === 'rag',
+      ) as Array<{ config?: Record<string, unknown> }>
+      if (ragNodes.some((node) => Array.isArray(node.config?.documentIds))) {
+        const selected = new Set<string>()
+        for (const node of ragNodes) {
+          const list = node.config?.documentIds
+          if (!Array.isArray(list)) continue
+          for (const id of list) {
+            if (typeof id === 'string' && id.trim()) selected.add(id.trim())
+          }
+        }
+        update.documentIds = [...selected]
+      }
+    }
+  }
+
   // One-click deployment (Lane A, D1): publish is one action, the
   // toggle is another — they must not share a snapshot.
   //
@@ -346,6 +417,28 @@ export async function PATCH(
         )
       }
       update.deployedWorkflow = deployGraph
+      // Snapshot isolation covers more than the graph: the live run
+      // also reads prompt/model/greeting/file selection off the agent
+      // row, so editing those in the draft used to change live
+      // behaviour without a publish. Snapshot them too; loadRunnableAgent
+      // overlays them for live runs.
+      update.deployedPrompt = update.prompt ?? existing.prompt ?? null
+      update.deployedModel = update.model ?? existing.model ?? null
+      update.deployedGreeting = update.greeting ?? existing.greeting ?? null
+      // Published file selection comes from the graph being published
+      // (its rag steps), not a stale agent-level list: a file removed
+      // in the builder must not stay readable by the live agent.
+      const publishedScope = agentFileScopeParts(
+        {
+          documentIds: Array.isArray(update.documentIds)
+            ? update.documentIds
+            : Array.isArray(existing.documentIds)
+              ? existing.documentIds
+              : [],
+        },
+        deployGraph as never,
+      )
+      update.deployedDocumentIds = publishedScope.explicitAll ? null : publishedScope.documentIds
       update.deployedAt = new Date()
       update.status = 'active'
       update.liveVersion =
@@ -411,7 +504,7 @@ export async function PATCH(
       // One-click deployment (Lane A, D1/D6): a publish mints a
       // version row marked Published (and published: true), so the
       // versions list can tell a publish from an ordinary save.
-      notes: publishNotes ?? 'Workflow updated',
+      notes: publishNotes ?? 'Agent updated',
       ...(publishNotes ? { published: true } : {}),
     })
     await auditAgentLifecycle({ userId, action: 'agent.update', agentId: id })

@@ -1,6 +1,9 @@
+import crypto from 'crypto'
+
 import { NextRequest, NextResponse } from 'next/server'
 
 import { getDb } from '@/lib/mongo/mongo'
+import { isProduction } from '@/lib/env'
 
 const COLLECTIONS = [
   'workflow_runs',
@@ -22,8 +25,8 @@ const COLLECTIONS = [
 /**
  * Dev-only endpoint to force MongoDB collections to appear in the UI/Compass.
  *
- * This does NOT change your existing runtime behavior.
- * It only inserts ONE dummy document per missing collection.
+ * Lane D: POST only (GET must not mutate), and it creates the
+ * collection itself — no dummy/sample documents are inserted.
  *
  * Fail-closed by design:
  * - There is no default secret. `DEV_INIT_COLLECTIONS_SECRET` must be set,
@@ -33,25 +36,30 @@ const COLLECTIONS = [
  */
 function checkAccess(request: NextRequest): NextResponse | null {
   if (
-    process.env.NODE_ENV === 'production' &&
+    isProduction() &&
     process.env.DEV_INIT_COLLECTIONS_ALLOW_PRODUCTION !== 'true'
   ) {
-    return NextResponse.json(
-      { error: 'This endpoint is not available in production.' },
-      { status: 403 },
-    )
+    // 404, not 403: a dev endpoint must not confirm its own existence
+    // to an unauthenticated caller on a production deployment.
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
   }
 
   const expected = process.env.DEV_INIT_COLLECTIONS_SECRET
   if (!expected) {
+    // Plain words: the env var name is server config, not caller info.
     return NextResponse.json(
-      { error: 'DEV_INIT_COLLECTIONS_SECRET is not configured.' },
+      { error: 'This endpoint is not set up on this server.' },
       { status: 503 },
     )
   }
 
-  const secret = request.headers.get('x-dev-secret')
-  if (!secret || secret !== expected) {
+  const secret = request.headers.get('x-dev-secret') ?? ''
+  // Constant-time compare (lengths checked first — timingSafeEqual
+  // throws on unequal buffers); a plain !== leaks the secret prefix
+  // through response timing.
+  const presented = Buffer.from(secret)
+  const wanted = Buffer.from(expected)
+  if (presented.length !== wanted.length || !crypto.timingSafeEqual(presented, wanted)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
@@ -61,34 +69,24 @@ function checkAccess(request: NextRequest): NextResponse | null {
 async function initCollections() {
   const db = await getDb()
 
-  const results: Record<string, { inserted: boolean }> = {}
+  const results: Record<string, { created: boolean }> = {}
 
   for (const name of COLLECTIONS) {
-    const col = db.collection<{ _id: string; createdAt: Date }>(name)
-
-    const existing = await col.findOne({})
+    const existing = await db.collection(name).findOne({})
     if (existing) {
-      results[name] = { inserted: false }
+      results[name] = { created: false }
       continue
     }
-
-    await col.insertOne({
-      _id: `${name}:dev-init`,
-      createdAt: new Date(),
-    })
-
-    results[name] = { inserted: true }
+    try {
+      await db.createCollection(name)
+      results[name] = { created: true }
+    } catch {
+      // Already exists (empty) — that is the desired end state.
+      results[name] = { created: false }
+    }
   }
 
   return results
-}
-
-export async function GET(request: NextRequest) {
-  const denied = checkAccess(request)
-  if (denied) return denied
-
-  const results = await initCollections()
-  return NextResponse.json({ success: true, results })
 }
 
 export async function POST(request: NextRequest) {

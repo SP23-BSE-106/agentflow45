@@ -8,8 +8,8 @@
  * except inside the Authorization header.
  */
 
-import { IntegrationError } from '../errors'
-import { callJson, getDefaultTransport, withRetry } from '../transport'
+import { IntegrationError, scrubIntegrationError } from '../errors'
+import { callJson, getDefaultTransport, isIdempotentMethod, withRetry } from '../transport'
 import type { IntegrationTransport } from '../types'
 
 export function requireCredentialField(
@@ -65,10 +65,18 @@ export async function authorizedJson(
     transport?: IntegrationTransport
     maxRetries?: number
     retryBaseMs?: number
+    /** Authorization scheme prefix (default 'Bearer'; Discord: 'Bot'). */
+    authPrefix?: string
+    /** Safe to retry (default: derived from the HTTP method). */
+    idempotent?: boolean
   },
 ): Promise<unknown> {
   const transport = opts.transport ?? getDefaultTransport()
-  const headers: Record<string, string> = { ...(opts.extraHeaders ?? {}), Authorization: `Bearer ${opts.token}` }
+  const prefix = opts.authPrefix ?? 'Bearer'
+  const headers: Record<string, string> = {
+    ...(opts.extraHeaders ?? {}),
+    Authorization: prefix ? `${prefix} ${opts.token}` : opts.token,
+  }
   let body: string | undefined
   if (opts.rawBody !== undefined) {
     headers['Content-Type'] = opts.contentType ?? 'application/octet-stream'
@@ -77,11 +85,20 @@ export async function authorizedJson(
     headers['Content-Type'] = 'application/json'
     body = JSON.stringify(opts.body)
   }
-  const result = await withRetry(
-    () => callJson(provider, transport, { method: opts.method, url: opts.url, headers, body }),
-    { maxRetries: opts.maxRetries ?? 3, baseMs: opts.retryBaseMs ?? 200 },
-  )
-  return result.json
+  try {
+    const result = await withRetry(
+      () => callJson(provider, transport, { method: opts.method, url: opts.url, headers, body }),
+      {
+        maxRetries: opts.maxRetries ?? 3,
+        baseMs: opts.retryBaseMs ?? 200,
+        idempotent: opts.idempotent ?? isIdempotentMethod(opts.method),
+      },
+    )
+    return result.json
+  } catch (error) {
+    if (error instanceof IntegrationError) throw scrubIntegrationError(error, [opts.token])
+    throw error
+  }
 }
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'

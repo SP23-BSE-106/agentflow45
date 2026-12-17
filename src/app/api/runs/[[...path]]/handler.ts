@@ -3,9 +3,10 @@ import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { errorResponse } from '@/lib/api/errors'
+import { methodNotAllowed } from '@/lib/api/routeDispatch'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { GUEST_LOGIN_REQUIRED, getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
+import { rethrowIfServerFault, GUEST_LOGIN_REQUIRED, getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
 import {
   ensureAgentMessagesIndex,
   ensureAgentTasksIndex,
@@ -56,13 +57,25 @@ async function getAuthenticatedUserId(): Promise<string | null> {
   if (!token) return null
   try {
     return (await verifyJwtSession(token)).sub
-  } catch {
+  } catch (error) {
+    // DB/config fault rethrows to the dispatcher's plain 503; only a
+    // genuinely invalid session reads as signed-out (merge round).
+    rethrowIfServerFault(error)
     return null
   }
 }
 
 function isValidId(id: string): boolean {
   return ObjectId.isValid(id)
+}
+
+/** Lane D: subresource writes must name a run the caller owns. */
+async function ownedRunExists(runId: string, userId: string): Promise<boolean> {
+  const db = await getDb()
+  const run = await db
+    .collection('workflow_runs')
+    .findOne({ _id: new ObjectId(runId), userId }, { projection: { _id: 1 } })
+  return Boolean(run)
 }
 
 type PathParams = {
@@ -76,6 +89,8 @@ type PathParams = {
 /** GET /api/runs — recent runs for the caller's workspace. */
 async function listRuns(request: NextRequest) {
   const optional = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (optional instanceof NextResponse) return optional
   if (optional === 'invalid') return loginRequiredResponse()
   // Guest mode: a guest has no runs — empty list, never another user's.
   if (optional === 'guest') return NextResponse.json([])
@@ -84,7 +99,8 @@ async function listRuns(request: NextRequest) {
 
   const db = await getDb()
   const url = new URL(request.url)
-  const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100)
+  const rawLimit = Number(url.searchParams.get('limit') || 50)
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 50
 
   const runs = await db
     .collection('workflow_runs')
@@ -114,12 +130,20 @@ async function createRun(request: NextRequest) {
   if (!userId) return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
 
   const body = await request.json().catch(() => null)
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
 
   const { agentId, workflow, input, mode = 'sequential' } = body
-  if (agentId && !isValidId(agentId)) {
+  // Lane D: a queued run with neither an agent nor a workflow can never
+  // execute — refuse it instead of recording a fake queued run.
+  if (!agentId && (workflow === undefined || workflow === null)) {
+    return NextResponse.json(
+      { error: 'A run needs an agentId or a workflow to execute.' },
+      { status: 400 },
+    )
+  }
+  if (agentId !== undefined && agentId !== null && (typeof agentId !== 'string' || !isValidId(agentId))) {
     return NextResponse.json({ error: 'Invalid agent ID' }, { status: 400 })
   }
   if (workflow !== undefined && workflow !== null) {
@@ -129,7 +153,14 @@ async function createRun(request: NextRequest) {
     }
   }
 
+  if (mode !== 'sequential' && mode !== 'parallel') {
+    return NextResponse.json({ error: 'mode must be "sequential" or "parallel"' }, { status: 400 })
+  }
   const db = await getDb()
+  if (agentId) {
+    const owned = await db.collection('agents').findOne({ _id: new ObjectId(agentId), userId })
+    if (!owned) return NextResponse.json({ error: 'Agent not found' }, { status: 404 })
+  }
   await ensureAgentTasksIndex(db)
   await ensureAgentMessagesIndex(db)
   await ensureExecutionEventsIndex(db)
@@ -139,7 +170,13 @@ async function createRun(request: NextRequest) {
     userId,
     agentId: agentId || null,
     workflow: workflow ?? null,
-    input: typeof input === 'object' && input !== null ? input : {},
+    // A string input is the run's input, not something to drop to {}.
+    input:
+      typeof input === 'string'
+        ? { text: input.slice(0, 100_000) }
+        : typeof input === 'object' && input !== null && !Array.isArray(input)
+          ? input
+          : {},
     status: 'queued' as const,
     mode,
     startedAt: now,
@@ -193,7 +230,7 @@ async function actionRun(request: NextRequest, { runId }: PathParams) {
     return NextResponse.json({ error: 'Run not found' }, { status: 404 })
   }
 
-  if (action === 'cancel' && !['queued', 'running', 'paused'].includes(run.status)) {
+  if (action === 'cancel' && !['queued', 'running', 'paused', 'waiting', 'new'].includes(run.status)) {
     return NextResponse.json(
       { error: `Cannot cancel a run in '${run.status}' state` },
       { status: 409 },
@@ -233,20 +270,56 @@ async function actionRun(request: NextRequest, { runId }: PathParams) {
   }
 
   const newStatus = 'cancelled'
+  const previousStatus = run.status
 
-  await db
+  // Conditional: a run that finished between the read and this update
+  // keeps its real terminal status.
+  const cancelled = await db
     .collection('workflow_runs')
-    .updateOne({ _id: new ObjectId(runId), userId }, { $set: { status: newStatus } })
+    .updateOne(
+      { _id: new ObjectId(runId), userId, status: { $in: ['queued', 'running', 'paused', 'waiting', 'new'] } },
+      { $set: { status: newStatus, finishedAt: new Date() } },
+    )
+  if (cancelled.modifiedCount === 0) {
+    return NextResponse.json({ error: 'That run already finished and cannot be cancelled.' }, { status: 409 })
+  }
+  // A waiting run must not resume later, and a queued job must not
+  // start: remove the wait row and dead-letter queued jobs for it.
+  await db.collection('waiting_executions').deleteOne({ executionId: runId, userId }).catch(() => undefined)
+  const queuedJobs = await db.collection('execution_queue')
+    .find({ userId, runId, status: 'queued' }).toArray().catch(() => [])
+  for (const job of queuedJobs as Array<Record<string, unknown>>) {
+    await db.collection('execution_queue').updateOne(
+      { _id: job._id as ObjectId, status: 'queued' },
+      { $set: { status: 'dead', lastError: 'Cancelled by owner', finishedAt: new Date() } },
+    ).catch(() => undefined)
+  }
 
   await db.collection('execution_events').insertOne({
     userId,
     workflowRunId: runId,
     type: 'run.cancelled',
-    payload: { previousStatus: run.status, newStatus },
+    payload: { previousStatus, newStatus },
     createdAt: new Date(),
   })
 
-  return NextResponse.json({ ok: true, id: runId, status: newStatus, action })
+  // Honest cancel (Lane B): a queued/paused/waiting run stops now. A
+  // RUNNING run cannot be interrupted mid-step — the executor checks
+  // the cancelled flag between steps, so the step already running may
+  // finish (and its side effects stand) before the run stops. Say so
+  // instead of claiming an instant stop.
+  const message =
+    previousStatus === 'running'
+      ? 'Cancel requested. The step already running may finish; the run stops at the next step boundary and no further steps will start.'
+      : 'Run cancelled. It will not start or resume.'
+  return NextResponse.json({
+    ok: true,
+    id: runId,
+    status: newStatus,
+    action,
+    cancelRequested: previousStatus === 'running',
+    message,
+  })
 }
 
 /** GET /api/runs/:runId — get one run plus its tasks, messages and evaluations. */
@@ -342,6 +415,7 @@ async function listTasks(_request: NextRequest, { runId }: PathParams) {
     .collection('agent_tasks')
     .find({ userId, workflowRunId: runId })
     .sort({ createdAt: 1 })
+    .limit(500)
     .toArray()
 
   return NextResponse.json(tasks)
@@ -414,8 +488,9 @@ async function retryTask(request: NextRequest, { runId, id: taskId }: PathParams
   // Mark it `retrying` first (the status the old endpoint promised), then
   // actually re-execute it — the row below is re-read after the run, so
   // the caller sees the terminal outcome, never a stuck `retrying`.
-  await db.collection('agent_tasks').updateOne(
-    { _id: new ObjectId(taskId), userId, workflowRunId: runId },
+  // Atomic claim: two concurrent retries must not both re-execute.
+  const claim = await db.collection('agent_tasks').updateOne(
+    { _id: new ObjectId(taskId), userId, workflowRunId: runId, status: { $in: ['failed', 'retrying'] } },
     {
       $set: {
         status: 'retrying' as AgentTaskStatus,
@@ -425,6 +500,9 @@ async function retryTask(request: NextRequest, { runId, id: taskId }: PathParams
       },
     },
   )
+  if (claim.modifiedCount === 0) {
+    return NextResponse.json({ error: 'That task is already being retried.' }, { status: 409 })
+  }
 
   await db.collection('execution_events').insertOne({
     userId,
@@ -489,6 +567,7 @@ async function listMessages(_request: NextRequest, { runId }: PathParams) {
     .collection('agent_messages')
     .find({ userId, workflowRunId: runId })
     .sort({ createdAt: 1 })
+    .limit(500)
     .toArray()
 
   return NextResponse.json(messages)
@@ -504,7 +583,7 @@ async function createMessage(request: NextRequest, { runId }: PathParams) {
   }
 
   const body = await request.json().catch(() => null)
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
 
@@ -536,6 +615,37 @@ async function createMessage(request: NextRequest, { runId }: PathParams) {
   ]
   if (!validTypes.includes(type)) {
     return NextResponse.json({ error: 'Invalid message type' }, { status: 400 })
+  }
+  // Lane D: strict field shapes — wrong types were stored verbatim or
+  // silently dropped, and the parent run was never checked.
+  const idFields: Array<[string, unknown]> = [
+    ['toAgentId', toAgentId],
+    ['taskId', taskId],
+    ['parentMessageId', parentMessageId],
+    ['workflowId', workflowId],
+  ]
+  for (const [field, value] of idFields) {
+    if (value !== undefined && value !== null && (typeof value !== 'string' || value.length > 128)) {
+      return NextResponse.json({ error: `${field} must be a string id.` }, { status: 400 })
+    }
+  }
+  if (fromAgentId.length > 128) {
+    return NextResponse.json({ error: 'fromAgentId must be a string id.' }, { status: 400 })
+  }
+  if (!['low', 'normal', 'high', 'urgent'].includes(priority)) {
+    return NextResponse.json({ error: 'priority must be low, normal, high or urgent.' }, { status: 400 })
+  }
+  if (typeof requiresResponse !== 'boolean') {
+    return NextResponse.json({ error: 'requiresResponse must be true or false.' }, { status: 400 })
+  }
+  if (text !== undefined && (typeof text !== 'string' || text.length > 20_000)) {
+    return NextResponse.json({ error: 'text must be a string of at most 20000 characters.' }, { status: 400 })
+  }
+  if (payload !== undefined && JSON.stringify(payload)?.length > 100_000) {
+    return NextResponse.json({ error: 'payload is too large.' }, { status: 413 })
+  }
+  if (!(await ownedRunExists(runId, userId))) {
+    return NextResponse.json({ error: 'Run not found' }, { status: 404 })
   }
 
   const db = await getDb()
@@ -620,6 +730,7 @@ async function listEvaluations(_request: NextRequest, { runId }: PathParams) {
     .collection('agent_evaluations')
     .find({ userId, workflowRunId: runId })
     .sort({ createdAt: 1 })
+    .limit(500)
     .toArray()
 
   return NextResponse.json(evaluations)
@@ -635,7 +746,7 @@ async function createEvaluation(request: NextRequest, { runId }: PathParams) {
   }
 
   const body = await request.json().catch(() => null)
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
 
@@ -659,7 +770,32 @@ async function createEvaluation(request: NextRequest, { runId }: PathParams) {
   const overallScore =
     (parsed.accuracy + parsed.relevance + parsed.completeness + parsed.groundedness) / 4
 
+  // Lane D: the run and its target task must be the caller's; feedback
+  // is capped/typed instead of stored unbounded.
+  if (
+    feedback !== undefined &&
+    (!Array.isArray(feedback) ||
+      feedback.length > 50 ||
+      feedback.some((item: unknown) => typeof item !== 'string' || item.length > 2_000))
+  ) {
+    return NextResponse.json(
+      { error: 'feedback must be a list of at most 50 short strings.' },
+      { status: 400 },
+    )
+  }
+  if (evaluatorAgentId.length > 128) {
+    return NextResponse.json({ error: 'evaluatorAgentId must be a string id.' }, { status: 400 })
+  }
+  if (!(await ownedRunExists(runId, userId))) {
+    return NextResponse.json({ error: 'Run not found' }, { status: 404 })
+  }
   const db = await getDb()
+  const targetTask = await db
+    .collection('agent_tasks')
+    .findOne({ _id: new ObjectId(targetTaskId), userId, workflowRunId: runId }, { projection: { _id: 1 } })
+  if (!targetTask) {
+    return NextResponse.json({ error: 'Target task not found in this run.' }, { status: 404 })
+  }
   const now = new Date()
   const evaluation = {
     userId,
@@ -702,6 +838,7 @@ async function listEvents(_request: NextRequest, { runId }: PathParams) {
     .collection('execution_events')
     .find({ userId, workflowRunId: runId })
     .sort({ createdAt: 1 })
+    .limit(500)
     .toArray()
 
   return NextResponse.json(events)
@@ -788,42 +925,42 @@ export async function handle(
   switch (shape.kind) {
     case 'executions':
       if (method === 'GET') return executionsListGet()
-      return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+      return methodNotAllowed(['GET'])
 
     case 'executionResume':
       if (method === 'POST') return executionsResumePost(request, shape.executionId)
-      return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+      return methodNotAllowed(['POST'])
 
     case 'runs':
       if (method === 'GET') return listRuns(request)
       if (method === 'POST') return createRun(request)
-      return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+      return methodNotAllowed(["GET", "POST"])
 
     case 'run':
       if (method === 'GET') return getRun(request, { runId: shape.runId })
       if (method === 'POST') return actionRun(request, { runId: shape.runId })
-      return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+      return methodNotAllowed(["GET", "POST"])
 
     case 'section': {
       const { runId, section } = shape
       const params: PathParams = { runId, section }
       if (section === 'tasks') {
         if (method === 'GET') return listTasks(request, params)
-        return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+        return methodNotAllowed(["GET"])
       }
       if (section === 'messages') {
         if (method === 'GET') return listMessages(request, params)
         if (method === 'POST') return createMessage(request, params)
-        return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+        return methodNotAllowed(["GET", "POST"])
       }
       if (section === 'evaluations') {
         if (method === 'GET') return listEvaluations(request, params)
         if (method === 'POST') return createEvaluation(request, params)
-        return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+        return methodNotAllowed(["GET", "POST"])
       }
       if (section === 'events') {
         if (method === 'GET') return listEvents(request, params)
-        return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+        return methodNotAllowed(["GET"])
       }
       return NextResponse.json({ error: 'Not found' }, { status: 404 })
     }
@@ -834,11 +971,11 @@ export async function handle(
       if (section === 'tasks') {
         if (method === 'GET') return getTask(request, params)
         if (method === 'POST') return retryTask(request, params)
-        return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+        return methodNotAllowed(["GET", "POST"])
       }
       if (section === 'messages') {
         if (method === 'GET') return getMessage(request, params)
-        return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+        return methodNotAllowed(["GET"])
       }
       return NextResponse.json({ error: 'Not found' }, { status: 404 })
     }
@@ -849,7 +986,7 @@ export async function handle(
       if (method === 'POST') {
         return retryTask(request, { runId: shape.runId, id: shape.taskId })
       }
-      return NextResponse.json({ error: 'Method not allowed' }, { status: 405 })
+      return methodNotAllowed(["POST"])
     }
   }
 }

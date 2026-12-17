@@ -20,10 +20,11 @@ import { NextRequest } from 'next/server'
 import { ObjectId } from 'mongodb'
 
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { rethrowIfServerFault, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { checkOwnership } from '@/lib/permissions'
 import { rateLimit } from '@/lib/rateLimit'
 import { getDb } from '@/lib/mongo/mongo'
+import { isDbError, isServerConfigError, logError } from '@/lib/api/errors'
 import {
   deleteWebhookRegistration,
   registerWebhook,
@@ -37,7 +38,10 @@ async function getAuthenticatedUserId(): Promise<string | null> {
   if (!token) return null
   try {
     return (await verifyJwtSession(token)).sub
-  } catch {
+  } catch (error) {
+    // DB/config fault rethrows to the dispatcher's plain 503; only a
+    // genuinely invalid session reads as signed-out (merge round).
+    rethrowIfServerFault(error)
     return null
   }
 }
@@ -93,8 +97,12 @@ export async function registerTestWebhookPost(
   try {
     registration = await registerWebhook(db, { workflowId, userId, mode: 'test' })
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Could not register test webhook'
-    return json({ error: message }, 500)
+    // Never echo the raw error (merge round); db/config faults are 503.
+    logError('webhook register', error)
+    if (isDbError(error) || isServerConfigError(error)) {
+      return json({ error: 'Database is not available' }, 503)
+    }
+    return json({ error: 'Could not register the test webhook. Try again.' }, 500)
   }
 
   // The token travels in the URL, shown once to the owner who just asked

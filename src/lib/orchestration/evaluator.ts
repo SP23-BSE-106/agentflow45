@@ -16,6 +16,7 @@ import { getDb } from '@/lib/mongo/mongo'
 import { ObjectId } from 'mongodb'
 import { resolveRunAgentKey, resolveRunAgentKeys } from './resolveTeammate'
 import { citedNamesAreReal } from '@/lib/workflow/citationPrompt'
+import { isAgentPaused } from '@/lib/agents/paused'
 import type { EnrichedSource } from '@/lib/rag/sources'
 
 import { failTask } from './taskManager'
@@ -128,9 +129,14 @@ export const DEFAULT_RETRY_POLICY: RetryPolicy = {
  */
 export function isRetryableError(error: string, policy: RetryPolicy = DEFAULT_RETRY_POLICY): boolean {
   const text = (error ?? '').toLowerCase()
-  if ((policy.retryableErrors ?? []).some((pattern) => text.includes(pattern.toLowerCase()))) {
-    return true
+  // Word-boundary matching for every pattern: substring matching made
+  // '503' fire on a token count like 5030 and 'timeout' fire inside
+  // unrelated words, retrying failures a retry cannot cure.
+  const bounded = (pattern: string): boolean => {
+    const escaped = pattern.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`).test(text)
   }
+  if ((policy.retryableErrors ?? []).some(bounded)) return true
   if (/\b(429|502|503|504)\b/.test(text)) return true
   return false
 }
@@ -176,6 +182,8 @@ export async function evaluateTaskOutput(
     agentKeys?: AgentKey[]
     deadKeys?: Set<string>
     sources?: ReadonlyArray<EnrichedSource>
+    /** Lead model fallback when the critic agent has no model of its own. */
+    model?: string
   },
 ): Promise<EvaluationResult> {
   const db = await getDb()
@@ -192,12 +200,19 @@ export async function evaluateTaskOutput(
   const agentKey =
     options?.agentKey ?? (await resolveRunAgentKey(evaluatorAgent, userId))
   const agentKeys =
-    options?.agentKeys ??
-    (await resolveRunAgentKeys(evaluatorAgent, userId, options?.agentKey))
+    options?.agentKeys?.length
+      ? options.agentKeys
+      : await resolveRunAgentKeys(evaluatorAgent, userId, options?.agentKey)
   const completion = await chatCompletion({
     agentKey,
     agentKeys,
     deadKeys: options?.deadKeys,
+    // Critic's own configured model wins; otherwise the lead model
+    // the supervisor runs on — never a silent provider default when
+    // either is configured (Lane B).
+    ...((evaluatorAgent?.model ?? options?.model)
+      ? { model: evaluatorAgent?.model ?? options?.model }
+      : {}),
     system,
     prompt,
     maxTokens: 1024,
@@ -260,7 +275,12 @@ export async function evaluateTaskOutput(
   // An invented citation fails the evaluation outright (above). An
   // unparseable critic output is inconclusive, not a fail — unless the
   // deterministic check just produced a real verdict.
-  const passed = inventedCitations.length > 0 ? false : overallScore >= EVALUATION_PASS_THRESHOLD
+  // Per-criterion floor: a high average must not pass an output the
+  // critic scored accuracy 0 — wrong-but-relevant is still wrong.
+  const passed =
+    inventedCitations.length > 0
+      ? false
+      : overallScore >= EVALUATION_PASS_THRESHOLD && parsed.accuracy >= 0.5
   const inconclusive = parsed.unparseable && inventedCitations.length === 0
 
   const evaluation = {
@@ -408,6 +428,16 @@ export function parseEvaluation(text: string): EvaluationScores & { feedback: st
     }
   }
 
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      accuracy: 0,
+      relevance: 0,
+      completeness: 0,
+      groundedness: 0,
+      feedback: ['Could not parse evaluation output.'],
+      unparseable: true,
+    }
+  }
   const obj = raw as Record<string, unknown>
   const clamp = (value: unknown): number => {
     const n = Number(value)
@@ -519,14 +549,25 @@ export function isReviewExhausted(reviewCycle: number): boolean {
  * critic (the system prompt in this module, no agent row needed),
  * never skips evaluation.
  */
-export async function findCriticAgent(userId: string): Promise<Agent | null> {
+export async function findCriticAgent(
+  userId: string,
+  excludeAgentId?: string | null,
+): Promise<Agent | null> {
   const db = await getDb()
   const rows = (await db
     .collection('agents')
     .find({ userId, role: { $in: ['critic', 'fact_checker'] } })
-    .limit(1)
+    .sort({ createdAt: 1 })
     .toArray()) as unknown as Agent[]
-  return rows[0] ?? null
+  // Never the agent judging itself, never a paused critic. When every
+  // stored critic is excluded/paused the built-in default critic runs.
+  return (
+    rows.find(
+      (row) =>
+        !isAgentPaused(row) &&
+        (!excludeAgentId || String(row._id) !== String(excludeAgentId)),
+    ) ?? null
+  )
 }
 
 /** Outcome of the shared evaluate → revise → re-evaluate loop. */
@@ -537,6 +578,8 @@ export type CriticReviewResult =
       evaluation: EvaluationResult
       /** Revision attempts actually made (0 when the first evaluation passed). */
       revisions: number
+      /** Surfaced verdict notes (inconclusive / revise) — never silent. */
+      warnings?: string[]
     }
   | {
       accepted: false
@@ -544,6 +587,7 @@ export type CriticReviewResult =
       evaluation: EvaluationResult | null
       error: string
       revisions: number
+      warnings?: string[]
     }
 
 /**
@@ -574,7 +618,15 @@ export async function evaluateAndReviseOutput(args: {
   onEvaluated?: (evaluation: EvaluationResult) => void
   onRevised?: (output: unknown) => Promise<void> | void
 }): Promise<CriticReviewResult> {
-  const { userId, workflowRunId, taskId, critic, originalInput, agent, previousResults } = args
+  const { userId, workflowRunId, taskId, originalInput, agent, previousResults } = args
+  // An agent never criticises itself: fall back to the built-in critic.
+  const critic =
+    args.critic && agent && String(args.critic._id) === String(agent._id)
+      ? null
+      : args.critic && isAgentPaused(args.critic)
+        ? null
+        : args.critic
+  const warnings: string[] = []
   let acceptedOutput: unknown = args.output
   let reviewCycle = 0
   let revisions = 0
@@ -595,9 +647,24 @@ export async function evaluateAndReviseOutput(args: {
     )
     args.onEvaluated?.(evaluation)
 
+    if (evaluation.inconclusive) {
+      warnings.push(
+        'The critic could not judge this output (no verdict), so it was accepted unchecked — not approved.',
+      )
+    } else if (!evaluation.passed) {
+      warnings.push(
+        `The critic asked for a revision (score ${evaluation.overallScore.toFixed(2)}): ${evaluation.feedback.join('; ')}`,
+      )
+    }
     // Pass, or no verdict at all: the output stands.
     if (evaluation.passed || evaluation.inconclusive) {
-      return { accepted: true, output: acceptedOutput, evaluation, revisions }
+      return {
+        accepted: true,
+        output: acceptedOutput,
+        evaluation,
+        revisions,
+        ...(warnings.length ? { warnings } : {}),
+      }
     }
 
     if (isReviewExhausted(reviewCycle)) {
@@ -607,6 +674,7 @@ export async function evaluateAndReviseOutput(args: {
         evaluation,
         error: 'Review cycles exhausted',
         revisions,
+        ...(warnings.length ? { warnings } : {}),
       }
     }
 
@@ -620,7 +688,7 @@ export async function evaluateAndReviseOutput(args: {
       originalInput,
       previousResults,
       DEFAULT_RETRY_POLICY.backoffMs,
-      args.keyOptions,
+      { ...(args.keyOptions ?? {}), draft: acceptedOutput },
     )
     reviewCycle += 1
     revisions += 1
@@ -632,6 +700,7 @@ export async function evaluateAndReviseOutput(args: {
         evaluation,
         error: revision.error ?? 'Revision failed',
         revisions,
+        ...(warnings.length ? { warnings } : {}),
       }
     }
 
@@ -664,7 +733,13 @@ export async function retryTaskWithFeedback(
    * (B-M1/B-M5) share the run's candidate list + dead-key set when the
    * caller passes them; otherwise the list is resolved here.
    */
-  options?: { agentKey?: AgentKey; agentKeys?: AgentKey[]; deadKeys?: Set<string> },
+  options?: {
+    agentKey?: AgentKey
+    agentKeys?: AgentKey[]
+    deadKeys?: Set<string>
+    /** The draft under review — the revision prompt must include it. */
+    draft?: unknown
+  },
 ): Promise<{
   ok: boolean
   output?: unknown
@@ -708,20 +783,21 @@ export async function retryTaskWithFeedback(
 
   // Build a revision prompt that includes the critic feedback.
   const system = buildRevisionSystemPrompt(agent, feedback)
-  const prompt = buildRevisionPrompt(originalInput, previousResults)
+  const prompt = buildRevisionPrompt(originalInput, previousResults, options?.draft)
 
   // M15: the retry call runs on the run's key, not env-only — an explicit
   // caller key wins, else this agent's own key (agent → stored for its
   // provider → first stored).
   const agentKey =
     options?.agentKey ?? (await resolveRunAgentKey(agent, userId))
-  const agentKeys =
-    options?.agentKeys ??
-    (await resolveRunAgentKeys(agent, userId, options?.agentKey))
+  const agentKeys = options?.agentKeys?.length
+    ? options.agentKeys
+    : await resolveRunAgentKeys(agent, userId, options?.agentKey)
   const completion = await chatCompletion({
     agentKey,
     agentKeys,
     deadKeys: options?.deadKeys,
+    ...(agent?.model ? { model: agent.model } : {}),
     system,
     prompt,
     maxTokens: agent?.maxTokenBudget ?? 2048,
@@ -729,8 +805,10 @@ export async function retryTaskWithFeedback(
     timeoutMs: 30_000,
   })
 
-  if (!completion.ok) {
-    const error = `No inference provider answered: ${completion.failures?.map((f) => f.message).join('; ') || 'unknown'}`
+  if (!completion.ok || !completion.text.trim()) {
+    const error = completion.ok
+      ? `Revision by ${agent?.name ?? 'the agent'} came back empty.`
+      : `No inference provider answered: ${completion.failures?.map((f) => f.message).join('; ') || 'unknown'}`
     await failTask(taskId, userId, workflowRunId, error)
     return { ok: false, error, durationMs: Date.now() - start }
   }
@@ -798,11 +876,18 @@ function buildRevisionSystemPrompt(agent: Agent | null, feedback: string[]): str
 function buildRevisionPrompt(
   originalInput: string,
   previousResults: Record<string, unknown>,
+  draft?: unknown,
 ): string {
+  const fmt = (value: unknown): string =>
+    typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? String(value))
   const prior = Object.entries(previousResults)
     .filter(([, v]) => v !== undefined && v !== null)
-    .map(([nodeId, output]) => `Result from "${nodeId}":\n${String(output)}`)
+    .map(([nodeId, output]) => `Result from "${nodeId}":\n${fmt(output)}`)
     .join('\n\n---\n\n')
+  const draftBlock =
+    draft !== undefined && draft !== null && String(draft).trim() !== ''
+      ? `\n\nDraft under review (revise THIS text, do not invent a replacement from scratch):\n${fmt(draft)}`
+      : ''
 
-  return `Original request:\n${originalInput}\n\nPrevious results:\n${prior || '(none)'}\n\nProduce the revised output addressing the feedback above.`
+  return `Original request:\n${originalInput}\n\nPrevious results:\n${prior || '(none)'}${draftBlock}\n\nProduce the revised output addressing the feedback above.`
 }

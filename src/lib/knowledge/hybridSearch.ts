@@ -38,7 +38,7 @@
 import { getDb } from '@/lib/mongo/mongo'
 import { searchChunks } from '@/lib/rag/vectorStore'
 import { decryptChunkText, keywordScoreHashes, tokenize } from '@/lib/rag/chunkCrypto'
-import { SIMILARITY_THRESHOLD, parseTopK } from '@/lib/rag/grounding'
+import { SIMILARITY_THRESHOLD, parseTopK, selectDiverseHits } from '@/lib/rag/grounding'
 import { enrichSources } from '@/lib/rag/sources'
 import { resolveKbDocumentIds, KbError } from './store'
 import { KB_CHUNKS_COLLECTION, type KbVersionSelector } from './types'
@@ -104,7 +104,10 @@ export async function hybridSearch(options: {
   topK?: number
 }): Promise<HybridSearchOutcome> {
   const userId = String(options.userId)
-  const topK = parseTopK(options.topK, 5)
+  // Callers pass a resolved topK (explicit > workspace); the bare
+  // fallback is 3, the same default every other surface uses — the
+  // old 5 made knowledge search retrieve more than Settings said.
+  const topK = parseTopK(options.topK, 3)
   const queryTokens = tokenize(options.query)
   const version: KbVersionSelector = options.version ?? 'latest'
 
@@ -159,7 +162,10 @@ export async function hybridSearch(options: {
     })
     .filter((hit) => hit.score >= KEYWORD_CANDIDATE_FLOOR)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 10)
+    // Candidate pool scales with topK: a fixed 10 silently capped any
+    // topK above 10 on the keyword leg (and starved the diverse
+    // combine of a second document ranked just below the cut).
+    .slice(0, Math.min(50, Math.max(10, topK * 3)))
 
   // ── RRF fusion ────────────────────────────────────────────────────────
   type Fused = {
@@ -201,14 +207,18 @@ export async function hybridSearch(options: {
     }
   })
 
-  const ranked = [...fused.values()]
-    .sort(
+  // Diverse combine over the fused ranking: de-duplicate and soft-cap
+  // per document, same rule as the vector store, so one document
+  // cannot crowd another out of a multi-document answer.
+  const ranked = selectDiverseHits(
+    [...fused.values()].sort(
       (a, b) =>
         b.fusedScore - a.fusedScore ||
         (b.vectorScore ?? -1) - (a.vectorScore ?? -1) ||
         b.keywordScore - a.keywordScore,
-    )
-    .slice(0, topK)
+    ),
+    topK,
+  )
 
   // ── Decrypt keyword-only hits (at most topK decrypts) ────────────────
   // Vector-leg hits already arrive with decrypted text from searchChunks
@@ -223,7 +233,7 @@ export async function hybridSearch(options: {
 
   // ── Enrich with document name + KB + version (never invented) ─────────
   const enriched = await enrichSources(
-    ranked.map((hit) => ({ text: hit.text, similarity: hit.vectorScore ?? 0, documentId: hit.documentId })),
+    ranked.map((hit) => ({ text: hit.text, similarity: hit.vectorScore ?? 0, documentId: hit.documentId, chunkIndex: hit.chunkIndex })),
     userId,
   )
 
@@ -237,7 +247,10 @@ export async function hybridSearch(options: {
       ...(source?.knowledgeBaseId ? { knowledgeBaseId: source.knowledgeBaseId } : {}),
       ...(typeof source?.version === 'number' ? { version: source.version } : {}),
       chunkIndex: source?.chunkIndex ?? hit.chunkIndex,
-      text: source?.text ?? hit.text,
+      // Whole chunk text, never the 300-char source preview: the
+      // answer context is built from hit.text, and a silently
+      // truncated passage loses the chunk's tail mid-sentence.
+      text: hit.text,
       vectorScore: hit.vectorScore,
       keywordScore: hit.keywordScore,
       fusedScore: hit.fusedScore,

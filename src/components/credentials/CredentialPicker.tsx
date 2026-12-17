@@ -37,8 +37,21 @@
 import * as React from 'react'
 import { Button } from '@/components/ui/Button'
 import { CREDENTIAL_TYPES } from '@/lib/credentials/types'
+import {
+  SHARED_GOOGLE_TYPE,
+  isSharedNonGoogleType,
+  providerDisplayName,
+  uniqueProviderForType,
+} from '@/lib/credentials/providerMap'
 
-type SavedCredential = { id: string; type: string; name: string }
+type SavedCredential = {
+  id: string
+  type: string
+  name: string
+  providerId?: string
+  detached?: boolean
+  testedAt?: string
+}
 
 export type CredentialPickerProps = {
   /** Credential types this picker offers (one or more). */
@@ -52,6 +65,10 @@ export type CredentialPickerProps = {
   allowRemove?: boolean
   /** Text of the "none picked" option; defaults to "None — send no sign-in". */
   emptyOptionLabel?: string
+  /** App this step belongs to. When set (or inferable from a unique
+   *  credential type), only that app's sign-ins are offered — another
+   *  app's token is never offered for this step. */
+  providerId?: string
 }
 
 export function CredentialPicker({
@@ -61,6 +78,7 @@ export function CredentialPicker({
   required = false,
   allowRemove = false,
   emptyOptionLabel = 'None — send no sign-in',
+  providerId,
 }: CredentialPickerProps) {
   const [list, setList] = React.useState<SavedCredential[]>([])
   const [loadError, setLoadError] = React.useState<string | null>(null)
@@ -71,6 +89,7 @@ export function CredentialPicker({
   const [createError, setCreateError] = React.useState<string | null>(null)
   const [creating, setCreating] = React.useState(false)
   const [deleteId, setDeleteId] = React.useState<string | null>(null)
+  const [deleteError, setDeleteError] = React.useState<string | null>(null)
 
   const load = React.useCallback(async () => {
     try {
@@ -111,11 +130,17 @@ export function CredentialPicker({
     }
     setCreating(true)
     try {
+      const createProvider = providerId ?? uniqueProviderForType(createType) ?? undefined
       const res = await fetch('/api/credentials', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: createType, name: createName.trim(), fields: createFields }),
+        body: JSON.stringify({
+          type: createType,
+          name: createName.trim(),
+          fields: createFields,
+          ...(createProvider ? { providerId: createProvider } : {}),
+        }),
       })
       const body = await res.json().catch(() => null)
       if (!res.ok) {
@@ -140,17 +165,25 @@ export function CredentialPicker({
       return
     }
     setDeleteId(null)
+    setDeleteError(null)
     try {
       const res = await fetch(`/api/credentials/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         credentials: 'include',
       })
-      if (!res.ok) return
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        setDeleteError(
+          typeof body?.error === 'string' && body.error
+            ? body.error
+            : 'That sign-in could not be deleted. It is still saved.',
+        )
+        return
+      }
       await load()
       pick(typeName, '')
     } catch {
-      // The list on screen is stale until the next load; the sign-in
-      // itself is untouched when the request never arrived.
+      setDeleteError('That sign-in could not be deleted. It is still saved.')
     }
   }
 
@@ -159,7 +192,29 @@ export function CredentialPicker({
       {types.map((typeName) => {
         const definition = CREDENTIAL_TYPES[typeName]
         const selectedId = typeof value?.[typeName] === 'string' ? (value[typeName] as string) : ''
-        const options = list.filter((c) => c.type === typeName)
+        const stepProvider = providerId ?? uniqueProviderForType(typeName) ?? undefined
+        const options = list.filter((c) => {
+          if (c.type !== typeName || c.detached) return false
+          if (typeName === SHARED_GOOGLE_TYPE) return true
+          if (stepProvider) return !c.providerId || c.providerId === stepProvider
+          return true
+        })
+        const optionLabel = (c: SavedCredential): string => {
+          if (c.providerId && stepProvider && c.providerId === stepProvider) return c.name
+          if (c.providerId) return `${c.name} — belongs to ${providerDisplayName(c.providerId)}`
+          if (isSharedNonGoogleType(typeName))
+            return `${c.name} — not linked to an app yet (link it on Connect an app)`
+          return c.name
+        }
+        // Runtime auto-resolve default: exactly one connected row for
+        // this app will be used when nothing is picked.
+        const autoCandidates = options.filter(
+          (c) =>
+            typeName === SHARED_GOOGLE_TYPE ||
+            (stepProvider && c.providerId === stepProvider),
+        )
+        const autoDefault = !selectedId && autoCandidates.length === 1 ? autoCandidates[0] : null
+        const selectedMissing = Boolean(selectedId) && !options.some((c) => c.id === selectedId)
         return (
           <div key={typeName} className="space-y-1.5">
             <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">
@@ -172,10 +227,19 @@ export function CredentialPicker({
                 onChange={(e) => pick(typeName, e.target.value)}
                 className="select w-full"
               >
-                <option value="">{emptyOptionLabel}</option>
+                <option value="">
+                  {autoDefault
+                    ? `None picked — will use your connected sign-in “${autoDefault.name}”`
+                    : emptyOptionLabel}
+                </option>
+                {selectedMissing && (
+                  <option value={selectedId}>
+                    Saved sign-in no longer available — pick another
+                  </option>
+                )}
                 {options.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {optionLabel(c)}
                   </option>
                 ))}
               </select>
@@ -187,19 +251,36 @@ export function CredentialPicker({
                   onClick={() => remove(typeName, selectedId)}
                   className="shrink-0 text-[11px]"
                 >
-                  {deleteId === selectedId ? 'Confirm remove?' : 'Remove'}
+                  {deleteId === selectedId ? 'Delete for every agent?' : 'Delete'}
                 </Button>
               )}
             </div>
-            {!selectedId && required && (
+            {!selectedId && required && !autoDefault && (
               <p className="text-[10px] text-muted">
                 Pick a saved sign-in, or add one below — this step can&apos;t run without it.
+              </p>
+            )}
+            {selectedMissing && (
+              <p className="text-[10px] text-muted" role="alert">
+                The sign-in this step picked was deleted or disconnected. Pick another one —
+                this step cannot run until you do.
+              </p>
+            )}
+            {allowRemove && deleteId === selectedId && selectedId && (
+              <p className="text-[10px] text-muted" role="alert">
+                Delete removes this sign-in for every agent that uses it, not just this step.
+                The key may still be live at the provider.
               </p>
             )}
           </div>
         )
       })}
       {loadError && <p className="text-[10px] text-muted">{loadError}</p>}
+      {deleteError && (
+        <p className="text-[10px] text-muted" role="alert">
+          {deleteError}
+        </p>
+      )}
       <p className="text-[10px] text-muted">
         The secret itself is stored encrypted — only the sign-in&apos;s name is shown here, never its value.
       </p>

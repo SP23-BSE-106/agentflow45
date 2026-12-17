@@ -3,10 +3,11 @@ import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { MAX_INPUT_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
 import { loadRunnableAgent, runWorkflow } from '@/lib/workflow/runWorkflow'
+import { deploymentAnswerText } from '@/lib/workflow/sourceVisibility'
 
 
 /**
@@ -48,8 +49,9 @@ export async function POST(
     let userId: string
     try {
       userId = String((await verifyJwtSession(token)).sub)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
 
     const { id } = await params
@@ -87,7 +89,7 @@ export async function POST(
       return NextResponse.json(
         {
           error:
-            'This agent is not live yet, so there is nothing deployed to test. Open it in the Workflow Builder and press Deploy first, then send the test again.',
+            'This agent is not live yet, so there is nothing deployed to test. Open it in the Agent Builder and press Deploy first, then send the test again.',
           deployed: false,
         },
         { status: 409 },
@@ -98,8 +100,11 @@ export async function POST(
     try {
       result = await runWorkflow({ db, userId, agentId: id, input })
     } catch (error) {
-      const status = (error as { status?: number }).status ?? 500
-      if (status < 500) {
+      // Only a deliberate 4xx refusal echoes its plain message; a
+      // thrown status outside 400-499 (e.g. 200) is a generic 500,
+      // never a 200-with-error (merge round).
+      const status = (error as { status?: unknown }).status
+      if (typeof status === 'number' && status >= 400 && status < 500) {
         const message = error instanceof Error ? error.message : 'The test could not run.'
         return NextResponse.json({ error: message }, { status })
       }
@@ -113,7 +118,7 @@ export async function POST(
           executed: false,
           agentId: result.agentId,
           agentName: result.agentName,
-          output: result.output,
+          output: deploymentAnswerText(result.output, result.sources),
           deployed: true,
           error: result.error ?? 'The agent could not answer.',
           executedAt: new Date().toISOString(),
@@ -126,12 +131,14 @@ export async function POST(
       executed: true,
       agentId: result.agentId,
       agentName: result.agentName,
-      output: result.output,
+      // Sources by mode: this proves the DEPLOYED agent, so the reply
+      // is shaped exactly as an end user gets it — no sources field,
+      // no Source: markers or document names in the answer. The owner
+      // sees sources in the Testing Sandbox and run history instead.
+      output: deploymentAnswerText(result.output, result.sources),
       model: result.model,
       provider: result.provider,
-      sources: result.sources,
       deployed: true,
-      grounded: result.grounded,
       executedAt: new Date().toISOString(),
     })
   } catch {

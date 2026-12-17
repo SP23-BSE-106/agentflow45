@@ -56,7 +56,7 @@ function codeForStatus(status: number): { code: IntegrationErrorCode; retryable:
  */
 export function normalizeProviderError(provider: string, status: number, providerMessage?: string): IntegrationError {
   const { code, retryable } = codeForStatus(status)
-  const detail = providerMessage && providerMessage.length <= 200 ? `: ${providerMessage}` : ''
+  const detail = providerMessage && providerMessage.length <= 200 ? `: ${scrubSecrets(providerMessage)}` : ''
   return new IntegrationError(
     provider,
     code,
@@ -72,5 +72,33 @@ export function normalizeTransportError(provider: string, error: unknown): Integ
   if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('timedout')) {
     return new IntegrationError(provider, 'timeout', `${provider} request timed out.`, { retryable: true })
   }
-  return new IntegrationError(provider, 'network', `${provider} request could not be made (${message}).`, { retryable: true })
+  return new IntegrationError(provider, 'network', `${provider} request could not be made (${scrubSecrets(message)}).`, { retryable: true })
+}
+
+/**
+ * Scrub secrets out of a message before it is shown or stored: exact
+ * credential field values, plus URL query values and long path segments
+ * that look like tokens (provider errors and SSRF refusals can echo the
+ * request URL, which may carry the key in its query string or path).
+ */
+export function scrubSecrets(text: string, secretValues: unknown[] = []): string {
+  let out = text
+  for (const value of secretValues) {
+    if (typeof value === 'string' && value.trim().length >= 4) {
+      out = out.split(value.trim()).join('[redacted]')
+    }
+  }
+  // URL query strings: keep the address, drop every value.
+  out = out.replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/g, '$1?[redacted]')
+  // Telegram-style bot token in the URL path.
+  out = out.replace(/\/bot[^/\s]+\//g, '/bot[redacted]/')
+  // Bearer/Bot/Basic credentials echoed in text.
+  out = out.replace(/\b(Bearer|Bot|Basic|Client-ID|OAuth)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 [redacted]')
+  return out
+}
+
+/** Scrub an IntegrationError's message in place and return it. */
+export function scrubIntegrationError(error: IntegrationError, secretValues: unknown[]): IntegrationError {
+  error.message = scrubSecrets(error.message, secretValues)
+  return error
 }

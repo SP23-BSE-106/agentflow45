@@ -10,7 +10,7 @@ import {
 import { AGENT_ROLES } from '../agents/validation'
 import { MAKER_SKILL_PROMPT, type MakerDesign } from './makerSkill'
 import { repairDesignField, type DesignField } from './designValidation'
-import { derivePersona, extractExplicitName, promptWords, stripSecretsFromText, type AgentPersona } from './persona'
+import { derivePersona, extractExplicitName, isGenericAgentName, promptWords, stripSecretsFromText, type AgentPersona } from './persona'
 import { IRRELEVANT_QUESTION_RULE, PLAIN_WORDS_RULE } from './plainAnswer'
 import { isRecord } from '@/lib/guards'
 
@@ -69,10 +69,10 @@ export const GENERATE_MAX_TOKENS = 1024
  * for a document question never ships as source 'ai'.
  */
 export const GENERATE_SYSTEM_PROMPT = `You are an AI workflow generator. Output ONLY raw JSON, no markdown, no explanation.
-Shape: {"workflow":{"nodes":[{"id":"t","name":"Receive Question","type":"trigger"},{"id":"r","name":"Search My Files","type":"rag","config":{"topK":3}},{"id":"l","name":"Answer From Files","type":"llm","config":{"systemPrompt":"Answer only from the retrieved file context, citing sources."}},{"id":"o","name":"Return Answer","type":"output"}],"edges":[["t","r"],["r","l"],["l","o"]]}}
-Node types: trigger, llm, rag, api, condition, output, webhook, schedule, manualTrigger, errorTrigger, formTrigger, executeWorkflowTrigger, code, set, httpRequest, if, switch, merge, splitInBatches, wait, respondToWebhook, executeWorkflow, ask. Node ids are short (t, l, r, o, c1). Give every node a short "name" (2-4 words) naming THIS step's job in THIS agent (for example "Summarise Email", "Check Refund Policy", "Draft Report") — never the bare node type, never the same name twice. Omit description. Each llm systemPrompt is that step's own instruction, specific to this request, at most 20 words — never generic filler like "Answer the user." A condition node MUST have config.condition {"field":"state","operator":"contains","value":"..."} or config.expression 'state == "yes"'; compare only the state text or its length, no parentheses, no function calls. An api node MUST have a real config.url that the user gave in their instructions — never invent a URL; if the user gave no URL, leave the api node out. An httpRequest node MUST have a real config.url (one the user gave in their instructions — never invent one) and config.method ("GET" or "POST"); use it — not api — when the call needs a method, headers, or a body (config.headers {"Name":"value"}, config.body as a JSON string for POST). If the user gave no URL, leave the httpRequest node out too. An if node MUST have config.expression '$json.input == "yes"' or config.condition {"field":"input","operator":"==","value":"yes"}; the input text lives at $json.input — a bare 'state' is NOT allowed in if expressions (the if expression language only allows $json, $node, $input, $binary, $workflow, $now, $today, $vars, $jmespath, Math and the String/Number/Boolean/parseInt/parseFloat helpers). Its branches are the outgoing edges, first for true, last for false. A code node MUST have config.code with JavaScript that returns a new items array or mutates 'items' in place; each item is {json:{...}} and the input text is items[0].json.input — never items[0].text; no fetch, no process, no require. An executeWorkflow node asks another agent a question and uses that agent's answer as this step's result: it MUST have config.workflowName set to that agent's name exactly as the user wrote it (for example "billing agent") — never invent an id, never put an id in config.workflowId; the id is filled in from the user's own agents after generation, and the step is dropped if no such agent exists. Only emit an executeWorkflow node when the user asks to consult another agent (ASK-AGENT RULE below) — never add one unasked. REGISTRY STEPS (use only when the user asks for that behaviour): a switch node MUST have config.rules as a list of {"field","operator","value","output":"output0"|"output1"|"default"} (first match wins, no match goes to default); a merge node MUST have config.mode "append" or "combine"; a splitInBatches node MUST have config.batchSize (a number, e.g. 10); a wait node MUST have config.resumeKind "time" (with config.amount + config.unit "seconds"|"minutes"|"hours"|"days", or config.resumeAt as a date-time) or "webhook" or "form"; a set node MUST have config.values as a JSON object of fields to set (values may use {{ $json.field }}); a respondToWebhook node MUST have config.statusCode (e.g. 200) and config.body; an ask node MUST have config.to set to a teammate's role or name exactly as the user wrote it and config.text as the question — use it ONLY for a mid-run question to a teammate already on the team, never as the way to consult another agent (that is always executeWorkflow, ASK-AGENT RULE below); a schedule node starts the flow on a repeating schedule and needs no config; webhook, manualTrigger, errorTrigger, formTrigger and executeWorkflowTrigger start the flow and need no config (a webhook/form start is only the entry — the flow still needs its working steps after it). Size the workflow by the DESIGN LOGIC rule below.
+Shape: {"workflow":{"nodes":[{"id":"t","name":"Receive Question","type":"trigger"},{"id":"r","name":"Search My Files","type":"rag","config":{}},{"id":"l","name":"Answer From Files","type":"llm","config":{"systemPrompt":"Answer only from the retrieved file context, citing sources."}},{"id":"o","name":"Return Answer","type":"output"}],"edges":[["t","r"],["r","l"],["l","o"]]}}
+Node types: trigger, llm, rag, api, condition, output, webhook, schedule, manualTrigger, errorTrigger, formTrigger, executeWorkflowTrigger, code, set, httpRequest, if, switch, merge, splitInBatches, wait, respondToWebhook, executeWorkflow. Node ids are short (t, l, r, o, c1). Give every node a short "name" (2-4 words) naming THIS step's job in THIS agent (for example "Summarise Email", "Check Refund Policy", "Draft Report") — never the bare node type, never the same name twice. Omit description. Each llm systemPrompt is that step's own instruction, specific to this request, at most 20 words — never generic filler like "Answer the user." A condition node MUST have config.condition {"field":"state","operator":"contains","value":"..."} or config.expression 'state == "yes"'; compare only the state text or its length, no parentheses, no function calls. An api node MUST have a real config.url that the user gave in their instructions — never invent a URL; if the user gave no URL, leave the api node out. An httpRequest node MUST have a real config.url (one the user gave in their instructions — never invent one) and config.method ("GET" or "POST"); use it — not api — when the call needs a method, headers, or a body (config.headers {"Name":"value"}, config.body as a JSON string for POST). If the user gave no URL, leave the httpRequest node out too. An if node MUST have config.expression '$json.input == "yes"' or config.condition {"field":"input","operator":"==","value":"yes"}; the input text lives at $json.input — a bare 'state' is NOT allowed in if expressions (the if expression language only allows $json, $node, $input, $binary, $workflow, $now, $today, $vars, $jmespath, Math and the String/Number/Boolean/parseInt/parseFloat helpers). Its branches are the outgoing edges, first for true, last for false. A code node MUST have config.code with JavaScript that returns a new items array or mutates 'items' in place; each item is {json:{...}} and the input text is items[0].json.input — never items[0].text; no fetch, no process, no require. An executeWorkflow node asks another agent a question and uses that agent's answer as this step's result: it MUST have config.workflowName set to that agent's name exactly as the user wrote it (for example "billing agent") — never invent an id, never put an id in config.workflowId; the id is filled in from the user's own agents after generation, and the step is dropped if no such agent exists. Only emit an executeWorkflow node when the user asks to consult another agent (ASK-AGENT RULE below) — never add one unasked. REGISTRY STEPS (use only when the user asks for that behaviour): a switch node MUST have config.rules as a list of {"field","operator","value","output":"output0"|"output1"|"default"} (first match wins, no match goes to default); a merge node MUST have config.mode "append" or "combine"; a splitInBatches node MUST have config.batchSize (a number, e.g. 10); a wait node MUST have config.resumeKind "time" (with config.amount + config.unit "seconds"|"minutes"|"hours"|"days", or config.resumeAt as a date-time) or "webhook" or "form"; a set node MUST have config.values as a JSON object of fields to set (values may use {{ $json.field }}); a respondToWebhook node MUST have config.statusCode (e.g. 200) and config.body; a schedule node starts the flow on a repeating schedule and needs no config; webhook, manualTrigger, errorTrigger, formTrigger and executeWorkflowTrigger start the flow and need no config (a webhook/form start is only the entry — the flow still needs its working steps after it). Size the workflow by the DESIGN LOGIC rule below.
 NO-APPROVAL RULE: human approvals no longer exist — the agent does the work himself and completes the run on its own. When the user asks for approval, or to be asked before sending ("ask me before sending", "approve before sending"), do NOT insert a wait node, do NOT pause the run, and do NOT add any approval step: build the send step as asked and let the run complete on its own.
-ASK-AGENT RULE: when the user asks to consult another agent ("ask the billing agent about refunds", "ask the support agent whether…", "check with the refunds agent"), emit exactly one executeWorkflow node for each agent named, with config.workflowName set to that agent's name exactly as the user wrote it. The step's input is the workflow state (the user's question as it stands at that step), and its result is that agent's answer. Do not add any other step for the consultation itself — no extra llm node to "ask" and no api node to "call" the other agent.
+ASK-AGENT RULE: when the user asks to consult another agent ("ask the billing agent about refunds", "ask the support agent whether…", "check with the refunds agent"), emit exactly one executeWorkflow node for each agent named, with config.workflowName set to that agent's name exactly as the user wrote it. Placement: this agent tries its own documents first, so when the agent has a rag step, order the steps trigger → rag → answer llm → executeWorkflow → final llm → output — the ask step only calls the other agent when this agent's own documents do not cover the question, and the final llm merges the other agent's answer into ONE complete final answer. When the agent has no documents of its own, order trigger → executeWorkflow → llm → output. The ask step forwards the user's real question itself; never add an llm node to re-ask it and never an api node to "call" the other agent.
 DESIGN LOGIC — you are the designer, not a template filler. First work out from the request: the goal, what comes in, what must go out, which distinct jobs happen in between, where a real decision changes the path, and whether files/knowledge or a named outside service are truly involved. Then select nodes for THAT logic: one llm step per distinct job (understand/classify, retrieve, draft, check, format are different jobs — never crush a multi-job request into one generic llm step); a condition/if/switch only where the request has a real decision with different paths; a rag node only when the agent must answer from the user's files or knowledge; api/httpRequest steps only for a service or URL the user actually named; code/set/merge/splitInBatches steps only when data must be transformed, combined, or processed in batches. Size follows complexity: a simple one-job request is trigger → llm → output (3-4 nodes); a multi-job request gets one step per job (typically 5-9 nodes); never pad with steps that do no real work, and never reuse a fixed shape for different requests — different requests must produce visibly different agents. Order steps so each step's output feeds the next. If the user named specific steps, include every one of them in their order; steps they did not name are added only when this logic needs them, and a step the logic does not need is left out even if a similar agent would have it.
 DOCUMENT RULE: if the user asks about documents, files, uploads, knowledge, FAQs, manuals or policies — answering from their own documents — you MUST include exactly one rag node between trigger and llm. A workflow without it is rejected.
 SUPPORT RULE: when the user asks for a customer-support agent that answers questions from a knowledge base (greeting, suggested questions, intent classification, routing, RAG answers with citations), emit the support shape: trigger → greet llm (config.role "greet") → suggest llm (config.role "suggest") → classify llm (config.role "classify", systemPrompt "Classify the support request. Reply with exactly these three lines and nothing else: CATEGORY: <one of: billing, refunds, free trials, pricing/subscription plans, company policies, account/subscription issues, general product questions, technical support, other/unknown> KB_NEEDED: yes|no QUERY: <search query>") → a chain of condition nodes, one per label, each config.condition {"field":"state","operator":"contains","value":"CATEGORY: <label>"} with config.route "A" for the six policy labels, "B" for general product questions, "C" for technical support, each true edge to the rag node and each false edge to the next condition, the last false edge to a clarify llm node → rag → answer llm (config.role "answer", cite "Source: <document name>", refuse honestly when nothing was retrieved) → output; the clarify llm node also connects to output. Legacy node types only, unless the user also asks to consult another agent (ASK-AGENT RULE above) — then add exactly one executeWorkflow node to the shape, with config.workflowName set to that agent's name as written. Include all four role markers for a support agent. For any other request, do NOT use the support shape: choose only the steps that request needs, so different requests produce different agents.`
@@ -296,7 +296,7 @@ export function buildSupportWorkflow(): WorkflowGraph {
     })
   })
   nodes.push(
-    { id: 'rag', name: 'Retrieve Context', type: 'rag', description: 'Finds relevant document chunks.', config: { topK: 3 } },
+    { id: 'rag', name: 'Retrieve Context', type: 'rag', description: 'Finds relevant document chunks.', config: {} },
     { id: 'answer', name: 'Answer', type: 'llm', description: 'Writes a grounded answer with citations.', config: { role: 'answer', systemPrompt: SUPPORT_ANSWER_TASK } },
     { id: 'clarify', name: 'Clarify Request', type: 'llm', description: 'Gives the direct irrelevant answer (route D).', config: { route: 'D', systemPrompt: SUPPORT_CLARIFY_TASK } },
     { id: 'out', name: 'Return Answer', type: 'output', description: 'Returns the final answer.', config: {} },
@@ -579,7 +579,7 @@ export function repairGeneratedWorkflow(
         name: 'Retrieve Context',
         type: 'rag',
         description: 'Finds relevant document chunks.',
-        config: { topK: 3, documentIds: [] },
+        config: { documentIds: [] },
       })
       repairs.push('added the missing your-files step')
     }
@@ -610,6 +610,83 @@ export function repairGeneratedWorkflow(
         config: { role: 'answer', systemPrompt: SUPPORT_ANSWER_TASK },
       })
       repairs.push('added the missing answer step')
+    }
+  }
+
+  // Ask-another-agent wiring: the consulted agent's answer must feed
+  // a downstream answer step that merges it into ONE complete final
+  // answer — never straight to output, never a dead end. Insert a
+  // combine step in series after any ask step that lacks one.
+  for (const ask of graph.nodes.filter(
+    (node) => node.type === 'executeWorkflow' || (node.type as string) === 'ask',
+  )) {
+    const downstream = graph.edges
+      .filter((edge) => edge.source === ask.id)
+      .map((edge) => nodeById(edge.target))
+      .filter(Boolean) as WorkflowNode[]
+    const hasAnswerDownstream = downstream.some(
+      (node) => node.type === 'llm' && (roleOf(node) === undefined || roleOf(node) === 'answer'),
+    )
+    if (hasAnswerDownstream) continue
+    const combine: WorkflowNode = {
+      id: freshId('combine'),
+      name: 'Combine Answers',
+      type: 'llm',
+      description: 'Merges the connected agent answer into one complete final answer.',
+      config: {
+        role: 'answer',
+        systemPrompt:
+          'Write one complete final answer using the connected agent answer and your own documents.',
+      },
+    }
+    if (downstream.length > 0) {
+      insertAfter(ask.id, combine)
+    } else {
+      graph.nodes.push(combine)
+      graph.edges.push({ id: freshEdgeId(), source: ask.id, target: combine.id })
+      const out = outputNode()
+      if (out) graph.edges.push({ id: freshEdgeId(), source: combine.id, target: out.id })
+    }
+    repairs.push('wired the connected agent answer into a combine step')
+  }
+
+  // No orphan steps: a generated step nothing leads into can never
+  // run (and a join waiting on it would stick). Prune unreachable
+  // steps so every generated agent satisfies the graph invariants.
+  const entry = entryNode()
+  if (entry) {
+    const reachable = new Set<string>()
+    const queue = [entry.id]
+    while (queue.length) {
+      const id = queue.shift()!
+      if (reachable.has(id)) continue
+      reachable.add(id)
+      for (const edge of graph.edges) if (edge.source === id) queue.push(edge.target)
+    }
+    // Dead ends too: a step whose result can never reach the output
+    // does no work the user can see.
+    const out = outputNode()
+    const canReachOutput = new Set<string>()
+    if (out) {
+      const reverse = [out.id]
+      while (reverse.length) {
+        const id = reverse.shift()!
+        if (canReachOutput.has(id)) continue
+        canReachOutput.add(id)
+        for (const edge of graph.edges) if (edge.target === id) reverse.push(edge.source)
+      }
+    }
+    const keep = (node: WorkflowNode): boolean =>
+      reachable.has(node.id) && (!out || canReachOutput.has(node.id))
+    const orphans = graph.nodes.filter((node) => !keep(node))
+    if (orphans.length > 0 && orphans.length < graph.nodes.length) {
+      graph.nodes = graph.nodes.filter(keep)
+      graph.edges = graph.edges.filter(
+        (edge) => graph.nodes.some((n) => n.id === edge.source) && graph.nodes.some((n) => n.id === edge.target),
+      )
+      repairs.push(
+        `removed ${orphans.length} step${orphans.length === 1 ? '' : 's'} that could never run or never reached the answer`,
+      )
     }
   }
 
@@ -915,8 +992,8 @@ const GENERATE_NODE_TYPES = [
 
 /** Registry display names, so a model-emitted registry step reads the same in prune warnings as the step the builder palette adds. */
 const GENERATE_NODE_DISPLAY_NAMES: Record<string, string> = {
-  executeWorkflow: 'Execute Workflow',
-  executeWorkflowTrigger: 'Execute Workflow Trigger',
+  executeWorkflow: 'Ask another agent',
+  executeWorkflowTrigger: 'Asked by another agent',
   manualTrigger: 'Manual Trigger',
   errorTrigger: 'Error Trigger',
   formTrigger: 'Form Trigger',
@@ -1708,8 +1785,20 @@ export function designPersona(design: MakerDesign, prompt: string): DesignPerson
   // too, so the agent never introduces itself by a different name
   // than the one it is saved under. No explicit name in the prompt →
   // the design's name stands untouched.
+  // Round 10 (live bug): the AI named an agent "By This Workflow
+  // Agent" and it was saved as-is. A workflow-derived/generic design
+  // name is rejected and replaced with the proper name derived from
+  // the prompt; the greeting's copy of the bad name is swapped too.
+  if (isGenericAgentName(values.name)) {
+    const badName = values.name
+    values.name = fallback.name
+    if (!repairedFields.includes('name')) repairedFields.push('name')
+    if (badName && values.greeting.includes(badName)) {
+      values.greeting = values.greeting.replace(badName, values.name)
+    }
+  }
   const explicitName = extractExplicitName(prompt)
-  if (explicitName && values.name !== explicitName) {
+  if (explicitName && !isGenericAgentName(explicitName) && values.name !== explicitName) {
     const designName = values.name
     values.name = explicitName
     if (designName && values.greeting.includes(designName)) {
@@ -1872,17 +1961,24 @@ export function scopeRagToDocument(workflow: WorkflowGraph, documentId?: string)
 
 /**
  * One rag shape across every path that produces a rag node (generate,
- * template fallback, builder live-edit): type `rag`, config `{topK: 3}`
- * plus `documentId` when a file is attached. A model that omits the
- * rag config gets the default filled in; an explicit topK is kept.
- * The executor already defaults a missing topK to 3 at run time — this
- * makes the stored shape identical, not just the behaviour.
+ * template fallback, builder live-edit): type `rag` with NO stamped
+ * topK unless the user/prompt explicitly set one. A stamped topK of 3
+ * used to shadow the saved workspace default forever — the step
+ * looked configured when nobody had chosen anything. Absent topK
+ * inherits at runtime: explicit node value > workspace setting > 3
+ * (runRagNode + runWorkflow). A junk (non-numeric) topK is dropped so
+ * it inherits instead of silently pinning a value; an explicit
+ * numeric topK is kept exactly. Existing saved agents that already
+ * carry topK 3 keep it as an explicit value — generation cannot
+ * prove it was stamped rather than chosen, so it is not rewritten.
  */
 export function ensureRagDefaults(workflow: WorkflowGraph): WorkflowGraph {
   for (const node of workflow.nodes) {
     if (node.type !== 'rag') continue
     const config = { ...(node.config ?? {}) }
-    if (typeof config.topK !== 'number') config.topK = 3
+    if ('topK' in config && !(typeof config.topK === 'number' && Number.isFinite(config.topK))) {
+      delete config.topK
+    }
     node.config = config
   }
   return workflow

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { ErrorState } from "@/components/ui/ErrorState";
-import { describeError } from "@/lib/errors";
+import { describeError, reloadOnceForStaleChunk } from "@/lib/errors";
 
 /**
  * Root error page (canvas lane C1, contract E1): catches errors thrown
@@ -24,6 +24,7 @@ export default function GlobalError({
 
   React.useEffect(() => {
     console.error(error);
+    reloadOnceForStaleChunk(error);
   }, [error]);
 
   return (

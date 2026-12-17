@@ -60,7 +60,8 @@ export const CRM_DEFINITIONS: ConnectorDefinition[] = [
     category: 'CRM & Sales',
     logoSlug: 'zendesk',
     credentialType: 'zendeskAuth',
-    auth: { kind: 'token', field: 'token', placement: 'header' },
+    // API token + email = Basic email/token:token; OAuth token = Bearer.
+    auth: { kind: 'token', field: 'token', placement: 'header', basicEmailField: 'email', basicEmailSuffix: '/token' },
     baseUrl: 'https://zendesk.example.invalid',
     baseUrlField: 'baseUrl',
     operations: [

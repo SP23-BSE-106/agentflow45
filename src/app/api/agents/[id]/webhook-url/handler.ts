@@ -3,7 +3,7 @@ import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { webhookUrl } from '@/lib/triggers/webhooks'
 import { publicOrigin } from '@/lib/publicOrigin'
@@ -53,8 +53,9 @@ export async function GET(
     let userId: string
     try {
       userId = String((await verifyJwtSession(token)).sub)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
 
     const { id } = await params

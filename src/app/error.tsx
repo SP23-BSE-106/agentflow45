@@ -3,7 +3,7 @@
 import * as React from "react";
 import { PublicLayout } from "@/components/layout/PublicLayout";
 import { ErrorState } from "@/components/ui/ErrorState";
-import { describeError } from "@/lib/errors";
+import { describeError, reloadOnceForStaleChunk } from "@/lib/errors";
 
 /**
  * Route error page (canvas lane C1, contract E1): catches any error
@@ -21,6 +21,7 @@ export default function Error({
 
   React.useEffect(() => {
     console.error(error);
+    reloadOnceForStaleChunk(error);
   }, [error]);
 
   return (

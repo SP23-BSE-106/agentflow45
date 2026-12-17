@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { EMBEDDING_DIMENSION, EMBEDDING_MODEL } from '@/lib/rag/embeddings'
 import { getReindexJob, startReindexJob } from '@/lib/rag/reindexJobs'
-import { errorResponse } from '@/lib/api/errors'
+import { errorResponse, logError } from '@/lib/api/errors'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 
 /**
  * POST /api/rag/reindex
@@ -35,12 +35,27 @@ export async function POST(req: NextRequest) {
     let payload
     try {
       payload = await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
     const userId = String(payload.sub)
 
     const job = await startReindexJob(userId)
+
+    if (job.alreadyRunning) {
+      // Honest idempotence: this start minted nothing — a reindex was
+      // already running, and this is that job to poll.
+      return NextResponse.json({
+        success: true,
+        alreadyRunning: true,
+        jobId: job.jobId,
+        status: job.status,
+        total: job.total,
+        reindexed: job.reindexed,
+        message: `A reindex is already running for ${job.total} chunk(s). Poll GET /api/rag/reindex?jobId=${job.jobId} for status.`,
+      }, { status: 202 })
+    }
 
     if (job.total === 0) {
       return NextResponse.json({
@@ -63,7 +78,7 @@ export async function POST(req: NextRequest) {
       message: `Reindex started for ${job.total} chunk(s). Poll GET /api/rag/reindex?jobId=${job.jobId} for status.`,
     }, { status: 202 })
   } catch (error) {
-    console.error('[RAG Reindex] Error:', error)
+    logError('[RAG Reindex] Error:', error)
     // Never echo the raw error; errorResponse maps a down database to 503.
     return errorResponse(error, 'Reindex failed. Try again.')
   }
@@ -87,8 +102,9 @@ export async function GET(req: NextRequest) {
     let payload
     try {
       payload = await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
     const userId = String(payload.sub)
     const jobId = new URL(req.url).searchParams.get('jobId') ?? undefined
@@ -109,7 +125,7 @@ export async function GET(req: NextRequest) {
       finishedAt: job.finishedAt,
     })
   } catch (error) {
-    console.error('[RAG Reindex] Status error:', error)
+    logError('[RAG Reindex] Status error:', error)
     // Never echo the raw error; errorResponse maps a down database to 503.
     return errorResponse(error, 'Failed to read reindex status. Try again.')
   }

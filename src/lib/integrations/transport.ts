@@ -10,8 +10,10 @@
  *
  * Retry policy: 429 and 5xx (and network errors) are retried with
  * exponential backoff, honouring Retry-After when the provider sends
- * one (capped at 30 s). 401/403/404/400 are never retried — retrying a
- * bad credential or a bad request only burns quota.
+ * one (capped at 30 s) — but ONLY for idempotent calls. A non-idempotent
+ * POST/PATCH is never retried: the first attempt may have succeeded on
+ * the provider side, and a retry would duplicate the side effect (a
+ * second message, a second charge). 401/403/404/400 are never retried.
  */
 
 import { fetchPinnedUrl } from '@/lib/ssrf'
@@ -84,7 +86,7 @@ export function createStubTransport(routes: StubRoute[]): StubTransport {
  */
 export async function withRetry<T>(
   fn: () => Promise<T>,
-  opts?: { maxRetries?: number; baseMs?: number },
+  opts?: { maxRetries?: number; baseMs?: number; idempotent?: boolean },
 ): Promise<T> {
   const maxRetries = opts?.maxRetries ?? 3
   const baseMs = opts?.baseMs ?? 200
@@ -93,7 +95,14 @@ export async function withRetry<T>(
     try {
       return await fn()
     } catch (error) {
-      const retryable = error instanceof IntegrationError && error.retryable
+      // Non-idempotent calls retry ONLY an explicit rate-limit
+      // rejection (the provider did not process the request); a 5xx or
+      // network failure may have succeeded provider-side, so retrying
+      // could duplicate the side effect.
+      const retryable =
+        error instanceof IntegrationError &&
+        error.retryable &&
+        (opts?.idempotent !== false || error.code === 'rate_limited')
       if (!retryable || attempt >= maxRetries) throw error
       const afterMs =
         error instanceof IntegrationError && typeof error.retryAfterMs === 'number'
@@ -208,4 +217,48 @@ export function getDefaultTransport(): IntegrationTransport {
 
 export function __setDefaultTransportForTests(transport: IntegrationTransport | null): void {
   defaultTransportOverride = transport
+}
+
+/** HTTP methods that are safe to retry without duplicating a side effect. */
+export function isIdempotentMethod(method: string): boolean {
+  return ['GET', 'PUT', 'DELETE', 'HEAD'].includes(method.toUpperCase())
+}
+
+/**
+ * HTTP-200 error payloads: some APIs answer 200 with the failure inside
+ * the body. GraphQL returns `{ errors: [{ message }] }`; Vonage's SMS
+ * API returns per-message `status` codes where "0" is the only success.
+ * Returns a plain message when the payload is a failure, else null.
+ */
+export function errorPayloadMessage(kind: 'graphql' | 'vonageMessages', json: unknown): string | null {
+  if (!json || typeof json !== 'object') return null
+  const record = json as Record<string, unknown>
+  if (kind === 'graphql') {
+    const errors = record.errors
+    if (Array.isArray(errors) && errors.length > 0) {
+      const first = errors[0] as Record<string, unknown> | string
+      const message =
+        typeof first === 'string'
+          ? first
+          : typeof first?.message === 'string'
+            ? first.message
+            : 'the provider reported an error'
+      return message.slice(0, 200)
+    }
+    return null
+  }
+  const messages = record.messages
+  if (Array.isArray(messages)) {
+    for (const entry of messages) {
+      if (!entry || typeof entry !== 'object') continue
+      const message = entry as Record<string, unknown>
+      const status = String(message.status ?? '0')
+      if (status !== '0') {
+        const text =
+          typeof message['error-text'] === 'string' ? message['error-text'] : `status ${status}`
+        return text.slice(0, 200)
+      }
+    }
+  }
+  return null
 }

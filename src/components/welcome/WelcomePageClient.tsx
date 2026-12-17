@@ -51,9 +51,9 @@ const JOURNEY: Array<{ href: string; title: string; detail: string }> = [
     detail: "Put the agent where people can reach it.",
   },
   {
-    href: "/dashboard/orchestrate",
-    title: "Teams: agents asking each other questions",
-    detail: "Watch the conversation live as agents pass work to each other.",
+    href: "/workflow-builder",
+    title: "Connect agents: one asks another",
+    detail: "Add an Ask another agent step — when its own documents do not cover a question, it asks your other agent and replies with one complete answer.",
   },
 ];
 
@@ -167,12 +167,17 @@ export default function WelcomePageClient() {
               : {};
           setSavedAccountModels(accountModels);
           setSavedAccountBaseUrls(accountBaseUrls);
-          // No guest key in this browser: prefill the picker for the
-          // provider shown on mount from the account's saved model.
+          // No guest key in this browser: restore the service the
+          // account last saved (most recent first), with its model
+          // and base URL — reopening on the default provider is the
+          // Dec-12 wrong-provider bug.
           if (!loadByokKey()) {
-            const shown = LLM_PROVIDERS[0].id;
-            if (typeof accountModels[shown] === "string") setCustomModel(accountModels[shown]);
-            if (typeof accountBaseUrls[shown] === "string") setBaseUrl(accountBaseUrls[shown]);
+            const restored = providers.find((id) => getProviderPreset(id));
+            if (restored) {
+              setProvider(restored);
+              setCustomModel(typeof accountModels[restored] === "string" ? accountModels[restored] : "");
+              setBaseUrl(typeof accountBaseUrls[restored] === "string" ? accountBaseUrls[restored] : "");
+            }
           }
           if (providers.length > 0) {
             const labels = providers.map(
@@ -219,6 +224,8 @@ export default function WelcomePageClient() {
         if (!res.ok) throw new Error(data.error || "That key could not be saved");
         const label = getProviderPreset(provider)?.label ?? provider;
         setSavedLabel(`${label} key saved to your account`);
+        setSavedAccountModels((prev) => ({ ...prev, [provider]: customModel.trim() }));
+        setSavedAccountBaseUrls((prev) => ({ ...prev, [provider]: baseUrl.trim() }));
       } else {
         saveByokKey({
           provider,
@@ -253,7 +260,9 @@ export default function WelcomePageClient() {
     if (guest && guest.provider === id) {
       setCustomModel(guest.model ?? "");
       setBaseUrl(guest.baseUrl ?? "");
-    } else if (!guest) {
+    } else {
+      // Also when a guest key exists for a DIFFERENT provider: the old
+      // provider's model/base URL must not ride along to the new one.
       setCustomModel(savedAccountModels[id] ?? "");
       setBaseUrl(savedAccountBaseUrls[id] ?? "");
     }

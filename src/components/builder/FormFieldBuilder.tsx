@@ -48,10 +48,10 @@ export function normaliseFormFields(value: unknown): FormFieldDef[] {
         : "text";
     fields.push({
       name: item.name.trim(),
-      label:
-        typeof item.label === "string" && item.label.trim()
-          ? item.label.trim()
-          : item.name.trim(),
+      // Keep the label exactly as typed (including a trailing space
+      // mid-word and an empty label on a just-added question): trimming
+      // here made the controlled input snap back on every keystroke.
+      label: typeof item.label === "string" ? item.label : item.name.trim(),
       type,
       required: item.required === true,
       options: Array.isArray(item.options)
@@ -84,6 +84,49 @@ function valueText(value: unknown): string {
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (value === null || value === undefined) return "—";
   return JSON.stringify(value);
+}
+
+/** Choices, one per line, with local text so Enter can start a new
+ *  line (the stored list drops empty lines, so a fully controlled box
+ *  snapped back and a second choice was untypable). */
+function OptionsField({
+  options,
+  onChange,
+}: {
+  options: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const shown = options.join("\n");
+  const [text, setText] = React.useState(shown);
+  const [lastShown, setLastShown] = React.useState(shown);
+  const [emitted, setEmitted] = React.useState<string | null>(null);
+  if (shown !== lastShown) {
+    setLastShown(shown);
+    if (shown !== emitted) setText(shown);
+  }
+  return (
+    <div className="space-y-1.5">
+      <textarea
+        value={text}
+        onChange={(e) => {
+          const next = e.target.value;
+          setText(next);
+          const parsed = next
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+          setEmitted(parsed.join("\n"));
+          onChange(parsed);
+        }}
+        placeholder={"One choice per line, e.g.\nMorning\nAfternoon\nEvening"}
+        className="input min-h-16 w-full"
+        aria-label="Choices for this question, one per line"
+      />
+      <p className="text-[10px] text-muted">
+        One choice per line — people pick one from this list.
+      </p>
+    </div>
+  );
 }
 
 export function FormFieldBuilder({
@@ -179,25 +222,10 @@ export function FormFieldBuilder({
                 </Button>
               </div>
               {field.type === "select" && (
-                <div className="space-y-1.5">
-                  <textarea
-                    value={(field.options ?? []).join("\n")}
-                    onChange={(e) =>
-                      updateField(index, {
-                        options: e.target.value
-                          .split("\n")
-                          .map((line) => line.trim())
-                          .filter(Boolean),
-                      })
-                    }
-                    placeholder={"One choice per line, e.g.\nMorning\nAfternoon\nEvening"}
-                    className="input min-h-16 w-full"
-                    aria-label="Choices for this question, one per line"
-                  />
-                  <p className="text-[10px] text-muted">
-                    One choice per line — people pick one from this list.
-                  </p>
-                </div>
+                <OptionsField
+                  options={field.options ?? []}
+                  onChange={(options) => updateField(index, { options })}
+                />
               )}
             </div>
           ))}

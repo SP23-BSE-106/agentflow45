@@ -29,14 +29,22 @@ export type ExecutionStatus = (typeof EXECUTION_STATUSES)[number]
 
 export const COMPLETED_STATUSES: ExecutionStatus[] = ['crashed', 'error', 'success']
 
+
 export const TERMINAL_STATUSES: ExecutionStatus[] = [...COMPLETED_STATUSES, 'canceled']
 
+// Terminal across BOTH run vocabularies in workflow_runs: the item
+// executor writes success/error/crashed/canceled, runWorkflow writes
+// success/failed, the orchestrator writes completed/cancelled. A
+// 'failed' row is terminal even though it is not in EXECUTION_STATUSES.
+const TERMINAL_SPELLINGS = [...TERMINAL_STATUSES, 'failed', 'completed', 'cancelled']
+const COMPLETED_SPELLINGS = [...COMPLETED_STATUSES, 'failed', 'completed']
+
 export function isCompletedStatus(status: string): boolean {
-  return (COMPLETED_STATUSES as string[]).includes(status)
+  return COMPLETED_SPELLINGS.includes(status)
 }
 
 export function isTerminalStatus(status: string): boolean {
-  return (TERMINAL_STATUSES as string[]).includes(status)
+  return TERMINAL_SPELLINGS.includes(status)
 }
 
 const DEFAULT_STALE_AFTER_MS = 30 * 60 * 1000
@@ -58,10 +66,19 @@ export async function markStaleRunsCrashed(
   const stale = await handle.collection('workflow_runs').find(filter).toArray()
   let marked = 0
   for (const run of stale) {
-    const createdAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
-    if (Number.isNaN(createdAt.getTime()) || createdAt >= cutoff) continue
+    let createdAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
+    if (Number.isNaN(createdAt.getTime())) {
+      // No usable createdAt: fall back to the ObjectId's own timestamp
+      // instead of leaving the row 'running' forever.
+      const ts = (run._id as { getTimestamp?: () => Date })?.getTimestamp?.()
+      if (!ts) continue
+      createdAt = ts
+    }
+    if (createdAt >= cutoff) continue
     const result = await handle.collection('workflow_runs').updateOne(
-      { _id: run._id },
+      // Status guard: a run that finished between the find and this
+      // update must not be overwritten as crashed.
+      { _id: run._id, status: { $in: ['new', 'running'] } },
       { $set: { status: 'crashed', finishedAt: new Date(), error: 'Run did not finish; marked crashed.' } },
     )
     if (result.modifiedCount > 0) marked += 1

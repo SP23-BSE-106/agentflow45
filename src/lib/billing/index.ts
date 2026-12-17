@@ -8,5 +8,4 @@
 export * from './plans'
 export * from './entitlements'
 export * from './metering'
-export * from './teams'
 export * from './summary'

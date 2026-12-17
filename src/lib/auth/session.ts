@@ -15,6 +15,7 @@
 import { NextResponse } from 'next/server'
 
 import { getSessionTokenFromCookies, verifyJwtSession, type JwtPayload } from '@/lib/auth/jwt'
+import { errorResponse, isDbError, isServerConfigError, logError } from '@/lib/api/errors'
 
 export type AuthResult =
   | { userId: string; email: string; tokenVersion: number; payload: JwtPayload }
@@ -28,7 +29,35 @@ export function loginRequiredResponse(): NextResponse {
   return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
 }
 
-/** Return the authenticated user, or a ready-made 401 response. */
+/**
+ * A database outage or missing server secret during session
+ * verification is NOT a sign-in problem (merge round): answering 401
+ * "Log in" sends a signed-in user in circles and hides the real
+ * fault. Returns the plain 503 for those faults, or null when the
+ * failure really is the session (expired / tampered / revoked) and
+ * the caller's 401 is the honest answer. Every hand-rolled copy of
+ * the verify-then-401 pattern should funnel its catch through here
+ * (the memory / http-test handlers were the pattern).
+ */
+export function authErrorResponse(error: unknown): NextResponse | null {
+  if (isDbError(error) || isServerConfigError(error)) {
+    logError('auth session verification', error)
+    return errorResponse(error)
+  }
+  return null
+}
+
+/**
+ * For helpers that answer `string | null` (null = not signed in): a
+ * server fault must not collapse into null (which callers turn into
+ * 401). Rethrow it — the catch-all dispatcher maps it to the plain
+ * 503 via errorResponse.
+ */
+export function rethrowIfServerFault(error: unknown): void {
+  if (isDbError(error) || isServerConfigError(error)) throw error
+}
+
+/** Return the authenticated user, or a ready-made 401/503 response. */
 export async function requireAuth(): Promise<AuthResult> {
   const token = await getSessionTokenFromCookies()
   if (!token) return loginRequiredResponse()
@@ -40,23 +69,28 @@ export async function requireAuth(): Promise<AuthResult> {
       tokenVersion: payload.tokenVersion ?? 0,
       payload,
     }
-  } catch {
-    return loginRequiredResponse()
+  } catch (error) {
+    return authErrorResponse(error) ?? loginRequiredResponse()
   }
 }
 
 /**
  * Guest-aware auth for read endpoints that can answer a visitor with empty
  * state. Returns the authenticated user, `'guest'` when there is no session
- * cookie at all, or `'invalid'` when a cookie is present but does not verify
- * (expired / tampered). Callers must treat `'invalid'` exactly like a failed
- * login — 401 — and never like a guest: a visitor whose session expired must
- * be told to log in again, not silently shown an empty workspace.
+ * cookie at all, `'invalid'` when a cookie is present but does not verify
+ * (expired / tampered), or a ready-made 503 NextResponse when verification
+ * itself could not run (database down / missing server secret) — that is
+ * not a sign-in problem and must never read as 401 or as a guest. Callers
+ * must treat `'invalid'` exactly like a failed login — 401 — and never
+ * like a guest: a visitor whose session expired must be told to log in
+ * again, not silently shown an empty workspace; a NextResponse is returned
+ * to the caller as-is.
  */
 export type OptionalAuth =
   | { userId: string; email: string; tokenVersion: number; payload: JwtPayload }
   | 'guest'
   | 'invalid'
+  | NextResponse
 
 export async function getOptionalAuth(): Promise<OptionalAuth> {
   const token = await getSessionTokenFromCookies()
@@ -69,8 +103,8 @@ export async function getOptionalAuth(): Promise<OptionalAuth> {
       tokenVersion: payload.tokenVersion ?? 0,
       payload,
     }
-  } catch {
-    return 'invalid'
+  } catch (error) {
+    return authErrorResponse(error) ?? 'invalid'
   }
 }
 

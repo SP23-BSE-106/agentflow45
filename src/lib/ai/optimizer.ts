@@ -61,7 +61,7 @@ export function optimizeWorkflow(definition: WorkflowDefinition): OptimizationRe
       kind: 'excessive-model-calls',
       stepIds: llmNodes.map((n) => n.id),
       stepNames: llmNodes.map((n) => n.name),
-      message: `This workflow runs a model call on ${llmNodes.length} separate steps — every run pays for ${llmNodes.length} calls.`,
+      message: `This agent runs a model call on ${llmNodes.length} separate steps — every run pays for ${llmNodes.length} calls.`,
       saving: `Merging the drafting steps into one would save ${llmNodes.length - 1} model calls per run.`,
     })
   }

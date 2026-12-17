@@ -1,18 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { readJsonObject } from '@/lib/api/body'
 
 import { getDb } from '@/lib/mongo/mongo'
-import { rateLimit } from '@/lib/rateLimit'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { hashToken, newToken } from '@/lib/auth/tokens'
+import { asString } from '@/lib/auth/validation'
+import { publicOrigin } from '@/lib/publicOrigin'
 import { sendEmail } from '@/utils/mailer'
-
-function getAppOrigin(request: NextRequest) {
-  const forwardedProto = request.headers.get('x-forwarded-proto')
-  const forwardedHost = request.headers.get('x-forwarded-host')
-  if (forwardedProto && forwardedHost) {
-    return `${forwardedProto.split(',')[0].trim()}://${forwardedHost.split(',')[0].trim()}`
-  }
-  return new URL(request.url).origin
-}
+import { logError } from '@/lib/api/errors'
 
 /**
  * POST /api/auth/resend-verification { email }
@@ -21,13 +16,19 @@ function getAppOrigin(request: NextRequest) {
  * does not reveal which emails have signed up.
  */
 export async function POST(request: NextRequest) {
-  const body = (await request.json().catch(() => ({}))) as { email?: string }
-  const email = (body.email || '').trim().toLowerCase()
+  const parsedBody = await readJsonObject(request, 16384)
+  if (!parsedBody.ok) return parsedBody.response
+  const body = parsedBody.body as { email?: string }
+  const email = asString(body.email).trim().toLowerCase()
   if (!email) return NextResponse.json({ error: 'Missing email' }, { status: 400 })
 
   const rl = await rateLimit(`auth:resend-verification:${email}`, { windowMs: 60_000, max: 3 })
-  if (!rl.ok) {
-    return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
+  const ipRl = await rateLimit(`auth:resend-verification:ip:${getClientIp(request)}`, { windowMs: 60_000, max: 60 })
+  if (!rl.ok || !ipRl.ok) {
+    return NextResponse.json(
+      { error: 'Too many requests', retryAfterMs: rl.ok ? ipRl.retryAfterMs : rl.retryAfterMs },
+      { status: 429 },
+    )
   }
 
   const db = await getDb()
@@ -45,7 +46,7 @@ export async function POST(request: NextRequest) {
     },
   )
 
-  const origin = getAppOrigin(request)
+  const origin = publicOrigin(request)
   const verifyUrl = `${origin}/api/auth/verify-email?token=${verificationToken}`
   try {
     await sendEmail({
@@ -55,8 +56,11 @@ export async function POST(request: NextRequest) {
       html: `<div style="font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial;"><h2>Verify your email for AgentFlow</h2><p><a href="${verifyUrl}" style="display:inline-block;padding:10px 14px;background:#111827;color:#fff;text-decoration:none;border-radius:8px;">Verify Email</a></p><p style="color:#6b7280;font-size:12px;">This link expires in 1 hour.</p></div>`,
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to send verification email'
-    return NextResponse.json({ error: 'We could not send the verification email. Try again shortly.', emailSendError: message }, { status: 502 })
+    // Generic success either way: a 502 only when a pending record
+    // exists would reveal which emails have signed up, breaking the
+    // promise in this handler's header. The failure is logged; the
+    // token stays valid for a retry.
+    logError('resend-verification email', err)
   }
   return NextResponse.json({ success: true })
 }

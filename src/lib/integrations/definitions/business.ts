@@ -242,7 +242,7 @@ export const BUSINESS_DEFINITIONS: ConnectorDefinition[] = [
     category: 'Business',
     logoSlug: 'statuspage',
     credentialType: 'oauth2AccessToken',
-    auth: { kind: 'oauth2', field: 'accessToken', placement: 'header' },
+    auth: { kind: 'oauth2', field: 'accessToken', placement: 'header', prefix: 'OAuth' },
     baseUrl: 'https://api.statuspage.io',
     operations: [
       {

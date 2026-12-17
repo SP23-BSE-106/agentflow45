@@ -16,6 +16,26 @@ export default function LoginPageContent() {
   const [password, setPassword] = React.useState("");
 
   const [isLoading, setIsLoading] = React.useState(false);
+  const [resendState, setResendState] = React.useState<"" | "sending" | "sent">("");
+
+  // Resend the verification link for a pending signup. The endpoint
+  // answers the same generic success either way (it must not reveal
+  // which emails signed up), so the copy here stays generic too.
+  const handleResend = async () => {
+    if (!email.trim() || resendState === "sending") return;
+    setResendState("sending");
+    try {
+      await fetch("/api/auth/resend-verification", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: email.trim() }),
+      });
+    } catch {
+      // Same generic message: a network failure must not look like a
+      // verdict on whether the account exists.
+    }
+    setResendState("sent");
+  };
   const [isRetrying, setIsRetrying] = React.useState(false);
   const [error, setError] = React.useState("");
 
@@ -29,8 +49,13 @@ export default function LoginPageContent() {
   // relative path is accepted — anything else falls back to /dashboard, so
   // a crafted ?redirect= can never send the user to another site.
   const redirectParam = searchParams.get("redirect") || "";
+  // Reject backslashes too: "/\evil.example" is treated as a
+  // protocol-relative URL by browsers, so it would leave the site.
   const redirectTarget =
-    redirectParam.startsWith("/") && !redirectParam.startsWith("//") && redirectParam !== "/login"
+    redirectParam.startsWith("/") &&
+    !redirectParam.startsWith("//") &&
+    !redirectParam.includes("\\") &&
+    redirectParam !== "/login"
       ? redirectParam
       : "/dashboard";
 
@@ -102,6 +127,7 @@ export default function LoginPageContent() {
             <Input
               label="Email Address"
               type="email"
+              autoComplete="email"
               placeholder="name@company.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -111,6 +137,7 @@ export default function LoginPageContent() {
             <Input
               label="Password"
               type="password"
+              autoComplete="current-password"
               placeholder="Enter password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -129,6 +156,25 @@ export default function LoginPageContent() {
             </Button>
           </form>
 
+          <div className="mt-4 space-y-3">
+            <p className="text-center text-xs text-[var(--muted)]">
+              Signed up but never verified?{" "}
+              <button
+                type="button"
+                onClick={handleResend}
+                disabled={!email.trim() || resendState === "sending"}
+                className="font-semibold text-[var(--text)] underline underline-offset-2 disabled:opacity-50"
+              >
+                {resendState === "sending" ? "Sending…" : "Resend verification email"}
+              </button>
+            </p>
+            {resendState === "sent" && (
+              <p className="text-center text-xs text-[var(--muted)]" role="status">
+                If a pending signup exists for that email, a new verification link is on its way.
+              </p>
+            )}
+          </div>
+
           <p className="mt-6 text-center text-xs text-[var(--muted)]">
             Don&apos;t have an account?{" "}
             <Link href="/signup" className="font-semibold text-[var(--text)]">
@@ -137,13 +183,6 @@ export default function LoginPageContent() {
           </p>
         </div>
 
-        <blockquote className="mt-8 border-t border-[var(--border)] pt-4 text-sm leading-relaxed text-[var(--muted)]">
-          <p>“AgentFlow transformed our workflow structures.”</p>
-          <footer className="mt-2 text-xs">
-            <span className="font-semibold text-[var(--text)]">Marcus Vance</span> — Lead AI
-            Integration at Vercel
-          </footer>
-        </blockquote>
       </div>
     </div>
   );

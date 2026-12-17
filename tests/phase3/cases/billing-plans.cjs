@@ -26,14 +26,12 @@ test('billing: Free and Pro both define all four limits, Pro above Free', () => 
     const limits = getPlanLimits(plan)
     assert.strictEqual(typeof limits.runsPerMonth, 'number')
     assert.strictEqual(typeof limits.agents, 'number')
-    assert.strictEqual(typeof limits.teamSeats, 'number')
     assert.strictEqual(typeof limits.kbDocuments, 'number')
     assert.ok(limits.runsPerMonth > 0 && limits.agents > 0)
-    assert.ok(limits.teamSeats > 0 && limits.kbDocuments > 0)
+    assert.ok(limits.kbDocuments > 0)
   }
   assert.ok(PLANS.pro.limits.runsPerMonth > PLANS.free.limits.runsPerMonth)
   assert.ok(PLANS.pro.limits.agents > PLANS.free.limits.agents)
-  assert.ok(PLANS.pro.limits.teamSeats > PLANS.free.limits.teamSeats)
   assert.ok(PLANS.pro.limits.kbDocuments > PLANS.free.limits.kbDocuments)
   assert.strictEqual(PLANS.pro.priceCentsPerMonth, 1900)
   assert.strictEqual(PLANS.free.priceCentsPerMonth, 0)
@@ -94,15 +92,6 @@ test('billing: agent limit — Free cap enforced, reason names the cap', () => {
   assert.strictEqual(checkEntitlement('pro', 'agent', 100).allowed, false)
 })
 
-test('billing: seat limit — owner alone fits Free, a second seat does not', () => {
-  assert.strictEqual(checkEntitlement('free', 'seat', 0).allowed, true)
-  const denied = checkEntitlement('free', 'seat', 1)
-  assert.strictEqual(denied.allowed, false)
-  assert.ok(denied.reason.includes('team seats'), denied.reason)
-  assert.strictEqual(checkEntitlement('pro', 'seat', 9).allowed, true)
-  assert.strictEqual(checkEntitlement('pro', 'seat', 10).allowed, false)
-})
-
 test('billing: KB document limit — Free cap enforced', () => {
   assert.strictEqual(checkEntitlement('free', 'kb_document', 24).allowed, true)
   const denied = checkEntitlement('free', 'kb_document', 25)
@@ -124,13 +113,11 @@ test('billing: usageSummary reports used vs limit per kind', () => {
   const summary = usageSummary('free', {
     runsUsed: 42,
     agents: 3,
-    teamSeats: 0,
     kbDocuments: 7,
   })
   assert.strictEqual(summary.plan, 'free')
   assert.deepStrictEqual(summary.runs, { used: 42, limit: 100 })
   assert.deepStrictEqual(summary.agents, { used: 3, limit: 10 })
-  assert.deepStrictEqual(summary.teamSeats, { used: 0, limit: 1 })
   assert.deepStrictEqual(summary.kbDocuments, { used: 7, limit: 25 })
 })
 

@@ -80,10 +80,12 @@ export default function AnalyticsPage() {
   const [knowledge, setKnowledge] = React.useState<{ documents: number; chunks: number } | null>(null);
   const [keyCount, setKeyCount] = React.useState(0);
   const [runs, setRuns] = React.useState<RunRow[]>([]);
+  const [runsError, setRunsError] = React.useState<string | null>(null);
   const [runSummary, setRunSummary] = React.useState<RunSummary | null>(null);
   const [sizeMetric, setSizeMetric] = React.useState<"nodes" | "edges">("nodes");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = React.useState(false);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -124,9 +126,14 @@ export default function AnalyticsPage() {
         if (runsData && Array.isArray(runsData.runs)) {
           setRuns(runsData.runs);
           setRunSummary(runsData.summary ?? null);
+          setRunsError(null);
+        } else {
+          // A failed monitor read is not "no runs" — say so.
+          setRunsError("Past runs could not be loaded right now.");
         }
       } catch (loadError) {
         if (!cancelled) {
+          setLoadFailed(true);
           setError(loadError instanceof Error ? loadError.message : "Failed to load analytics.");
         }
       } finally {
@@ -193,10 +200,10 @@ export default function AnalyticsPage() {
   }, []);
 
   const stats = [
-    { label: "Agents", value: String(agents.length) },
-    { label: "Workflow steps", value: String(totalNodes) },
-    { label: "File pieces", value: String(knowledge?.chunks ?? 0) },
-    { label: "App passwords", value: String(keyCount) },
+    { label: "Agents", value: loading || loadFailed ? "—" : String(agents.length) },
+    { label: "Agent steps", value: loading || loadFailed ? "—" : String(totalNodes) },
+    { label: "File pieces", value: loading || loadFailed ? "—" : String(knowledge?.chunks ?? 0) },
+    { label: "App passwords", value: loading || loadFailed ? "—" : String(keyCount) },
   ];
 
   return (
@@ -209,7 +216,7 @@ export default function AnalyticsPage() {
             Workspace Analytics
           </h1>
           <p className="max-w-[68ch] text-sm leading-relaxed text-[var(--muted)]">
-            Live counts from your workspace: agents, saved workflow steps, your files and app passwords.
+            Live counts from your workspace: agents, saved agent steps, your files and app passwords.
           </p>
         </div>
 
@@ -246,15 +253,19 @@ export default function AnalyticsPage() {
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold">Agent controls</h2>
-              <p className="text-xs text-[var(--muted)]">Pause or resume agents without deleting their workflows.</p>
+              <p className="text-xs text-[var(--muted)]">Pause or resume agents without deleting them.</p>
             </div>
             <p className="status-line">
               <span className={agents.some((a) => a.status === "paused") ? "lamp lamp-paused" : "lamp lamp-ok"} aria-hidden />
-              {agents.filter((a) => a.status === "active").length} active / {agents.filter((a) => a.status === "paused").length} paused
+              {agents.filter((a) => a.status === "active").length} active / {agents.filter((a) => a.status === "paused").length} paused / {agents.filter((a) => a.status !== "active" && a.status !== "paused").length} draft
             </p>
           </div>
           {agents.length === 0 ? (
-            <EmptyState title="No agents yet" hint="Create an agent to control it here." />
+            loadFailed ? (
+              <p className="notice notice-danger" role="alert">Your agents could not be loaded — refresh the page to try again.</p>
+            ) : (
+              <EmptyState title="No agents yet" hint="Create an agent to control it here." />
+            )
           ) : (
             <div>
               {agents.map((agent) => (
@@ -268,11 +279,15 @@ export default function AnalyticsPage() {
                   <span className="flex shrink-0 items-center gap-3">
                     <span className="status-line">
                       <span className={agent.status === "active" ? "lamp lamp-ok" : "lamp lamp-paused"} aria-hidden />
-                      {agent.status === "active" ? "Active" : "Paused"}
+                      {agent.status === "active" ? "Active" : agent.status === "paused" ? "Paused" : "Draft"}
                     </span>
-                    <button type="button" className="btn btn-secondary" onClick={() => handleToggleAgentStatus(agent)}>
-                      {agent.status === "active" ? "Pause" : "Resume"}
-                    </button>
+                    {agent.status === "active" || agent.status === "paused" ? (
+                      <button type="button" className="btn btn-secondary" onClick={() => handleToggleAgentStatus(agent)}>
+                        {agent.status === "active" ? "Pause" : "Resume"}
+                      </button>
+                    ) : (
+                      <span className="text-xs text-[var(--muted)]">Publish it to run it</span>
+                    )}
                   </span>
                 </div>
               ))}
@@ -293,21 +308,25 @@ export default function AnalyticsPage() {
               <span className={runSummary && runSummary.failed > 0 ? "lamp lamp-paused" : "lamp lamp-ok"} aria-hidden />
               {runSummary
                 ? `${runSummary.succeeded} worked / ${runSummary.failed} didn't work`
-                : "No runs yet"}
+                : runsError
+                  ? "Past runs could not be loaded"
+                  : "No runs yet"}
             </p>
           </div>
 
           <dl className="mb-6 grid grid-cols-2 gap-x-6 gap-y-4 border-b border-[var(--border)] pb-6 lg:grid-cols-4">
-            <Metric label="Runs" value={String(runSummary?.total ?? 0)} />
-            <Metric label="Worked" value={String(runSummary?.succeeded ?? 0)} />
-            <Metric label="Didn't work" value={String(runSummary?.failed ?? 0)} />
+            <Metric label="Runs" value={runSummary ? String(runSummary.total) : "—"} />
+            <Metric label="Worked" value={runSummary ? String(runSummary.succeeded) : "—"} />
+            <Metric label="Didn't work" value={runSummary ? String(runSummary.failed) : "—"} />
             <Metric
               label="Average time"
               value={runSummary?.avgDurationMs != null ? `${runSummary.avgDurationMs} ms` : "—"}
             />
           </dl>
 
-          {runs.length === 0 ? (
+          {runsError && runs.length === 0 ? (
+            <p className="notice notice-danger" role="alert">{runsError}</p>
+          ) : runs.length === 0 ? (
             <EmptyState
               title="No runs yet"
               hint="Open Try it out from the menu and send a message — every run lands here with how long it took and which model answered."
@@ -318,6 +337,7 @@ export default function AnalyticsPage() {
                 <thead>
                   <tr>
                     <th>When</th>
+                    <th>Agent</th>
                     <th>What</th>
                     <th>Your message</th>
                     <th>Result</th>
@@ -331,6 +351,9 @@ export default function AnalyticsPage() {
                       <td className="whitespace-nowrap font-mono text-xs text-[var(--muted)]">
                         {run.createdAt ? new Date(run.createdAt).toLocaleString() : "—"}
                       </td>
+                      <td className="max-w-[180px] truncate text-xs font-semibold" title={run.agentName ?? undefined}>
+                        {run.agentName ?? "Agent name not recorded"}
+                      </td>
                       <td className="font-mono text-xs">
                         {run.kind === "session" ? "Saved chat" : "Run"}
                       </td>
@@ -342,8 +365,8 @@ export default function AnalyticsPage() {
                       </td>
                       <td className="text-xs">
                         <span className="status-line">
-                          <span className={run.status === "failed" ? "lamp lamp-danger" : "lamp lamp-ok"} aria-hidden />
-                          {run.status === "failed" ? "Failed" : "Success"}
+                          <span className={run.status === "failed" ? "lamp lamp-danger" : run.status === "success" ? "lamp lamp-ok" : "lamp lamp-paused"} aria-hidden />
+                          {run.status === "failed" ? "Failed" : run.status === "success" ? "Success" : run.status === "cancelled" ? "Cancelled" : "In progress"}
                         </span>
                         {run.sourceCount > 0 && (
                           <span className="text-[var(--muted)]"> · {run.sourceCount} passages</span>
@@ -378,13 +401,14 @@ export default function AnalyticsPage() {
           </h2>
           <p className="max-w-[72ch] text-xs leading-relaxed text-[var(--muted)]">
             Run counts and how long runs took come from Past runs above — real records written when Try it out
-            runs a message. Token spend, per-step timings and retry counts are still captured nowhere in
-            the platform, so they are left out rather than estimated. The size of your files, workflow structure and
+            runs a message. Cost above is an estimate from the token counts providers reported, where they
+            reported them; runs without reported tokens say &ldquo;cost unknown&rdquo;. Retry counts are captured
+            nowhere, so they are left out rather than estimated. The size of your files, agent steps and
             app passwords are counted directly from your records.
             {agents.length > 0 && (
               <span className="mt-1 block text-[var(--text)]">
                 Right now: {agents.length} {agents.length === 1 ? "agent" : "agents"}, {activeAgents} active,{" "}
-                {totalNodes} workflow steps, {knowledge?.documents ?? 0}{" "}
+                {totalNodes} agent steps, {knowledge?.documents ?? 0}{" "}
                 {(knowledge?.documents ?? 0) === 1 ? "document" : "documents"} indexed,{" "}
                 {runSummary?.total ?? 0} {(runSummary?.total ?? 0) === 1 ? "run" : "runs"} recorded.
               </span>

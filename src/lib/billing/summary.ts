@@ -5,10 +5,10 @@
  */
 import type { Db } from 'mongodb'
 import { ObjectId } from 'mongodb'
-import type { SubscriptionLike } from '@/lib/payments'
+import { effectiveSubscriptionStatus, type SubscriptionLike } from '@/lib/payments'
 import { planForUser, getPlanLimits, type PlanId } from './plans'
 import { subscriptionNotice, usageSummary, type UsageSummary } from './entitlements'
-import { countAgents, countKbDocuments, countTeamSeats, getMonthlyUsage, monthKey } from './metering'
+import { countAgents, countKbDocuments, getMonthlyUsage, monthKey } from './metering'
 
 export type BillingSummary = {
   plan: PlanId
@@ -21,12 +21,11 @@ export type BillingSummary = {
     endsAt: string | null
     notice: string | null
   }
-  teamId: string | null
 }
 
 export async function getBillingSummary(
   db: Db,
-  scope: { userId: string; teamId?: string | null; now?: Date },
+  scope: { userId: string; now?: Date },
 ): Promise<BillingSummary | null> {
   const now = scope.now ?? new Date()
   const user = await db
@@ -35,14 +34,10 @@ export async function getBillingSummary(
   if (!user) return null
   const plan = planForUser(user, now)
   const month = monthKey(now)
-  const teamId = scope.teamId ?? null
-  const monthly = await getMonthlyUsage(db, { userId: scope.userId, teamId, month })
-  const [agents, kbDocuments, teamSeats] = await Promise.all([
+  const monthly = await getMonthlyUsage(db, { userId: scope.userId, month })
+  const [agents, kbDocuments] = await Promise.all([
     countAgents(db, scope.userId),
     countKbDocuments(db, scope.userId),
-    // Team scope counts the team's members (owner included). Personal
-    // scope has no team, so no team seats are used.
-    teamId ? countTeamSeats(db, teamId) : Promise.resolve(0),
   ])
   const endsAt = user.subscriptionEndsAt ? new Date(user.subscriptionEndsAt) : null
   return {
@@ -51,16 +46,16 @@ export async function getBillingSummary(
     usage: usageSummary(plan, {
       runsUsed: monthly.runs,
       agents,
-      teamSeats,
       kbDocuments,
     }),
     month,
     subscription: {
       plan: user.subscriptionPlan ?? null,
-      status: user.subscriptionStatus ?? null,
+      // Effective status, never the raw stored one: a Pro record whose
+      // paid term has passed reports `expired`, not `active`.
+      status: effectiveSubscriptionStatus(user, now),
       endsAt: endsAt && !Number.isNaN(endsAt.getTime()) ? endsAt.toISOString() : null,
       notice: subscriptionNotice(user, now),
     },
-    teamId,
   }
 }

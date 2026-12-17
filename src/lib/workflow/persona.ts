@@ -99,6 +99,10 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   // Itself", and a pasted key must not name it "Key Removed".
   'introduce', 'itself', 'yourself', 'himself', 'herself', 'themselves',
   'myself', 'called', 'named', 'name', 'key', 'removed',
+  // Round 10: an agent is named for what it does, never "workflow" /
+  // "automation" (Zohaib's standing rule) — those words carry no
+  // identity and produced "By This Workflow Agent" live.
+  'workflow', 'workflows', 'automation', 'automations',
 ])
 
 /** Words that end a derived name on their own — no " Agent" appended. */
@@ -194,6 +198,37 @@ export function deriveRole(prompt: string): AgentRole {
 }
 
 // ─── Name ─────────────────────────────────────────────────────────────────
+
+/**
+ * True when a candidate agent name is workflow-derived or generic
+ * rather than a proper name (Round 10, live bug: the AI named an
+ * agent "By This Workflow Agent (5)"). Rejected shapes: any name
+ * containing workflow/automation, a name opening with a function
+ * word ("By This …", "For The …"), and a name made only of generic
+ * words ("Generated Agent", "Helper Agent", "New Agent"). Callers
+ * derive a proper name from the prompt instead.
+ */
+export function isGenericAgentName(raw: unknown): boolean {
+  const name = String(raw ?? '')
+    .replace(/\s*\(\d+\)\s*$/, '')
+    .trim()
+    .toLowerCase()
+  if (!name) return true
+  const words = name.split(/[^a-z0-9]+/).filter(Boolean)
+  if (words.length === 0) return true
+  if (words.some((w) => w === 'workflow' || w === 'workflows' || w === 'automation' || w === 'automations')) {
+    return true
+  }
+  if (['by', 'this', 'that', 'the', 'a', 'an', 'for', 'with', 'from', 'to', 'of'].includes(words[0])) {
+    return true
+  }
+  const GENERIC = new Set([
+    'agent', 'helper', 'assistant', 'bot', 'new', 'generated', 'untitled',
+    'draft', 'my', 'your', 'the', 'a', 'an', 'this', 'that', 'by', 'for',
+    'ai', 'smart', 'custom', 'general',
+  ])
+  return words.every((w) => GENERIC.has(w))
+}
 
 export function deriveName(prompt: string): string {
   const words = contentWords(prompt)
@@ -298,6 +333,23 @@ function buildSentenceName(prompt: string): string | null {
   return cleaned ? withAgentSuffix(cleaned) : null
 }
 
+/**
+ * (2b) Role line: "You are the Acme Shopping Customer Care Agent."
+ * The prompt's own identity sentence IS the proper name — it wins over
+ * any later "called …" phrase (live bug: "…which is called by this
+ * workflow" extracted as the name "By This Workflow Agent").
+ */
+function youAreName(prompt: string): string | null {
+  const clean = stripSecretsFromText(prompt)
+  const match = clean.match(
+    /\b[Yy]ou are\s+(?:the\s+|a\s+|an\s+)?([A-Z][\w-]*(?:\s+[A-Z][\w-]*){0,5}?\s+(?:Agent|Assistant|Helper|Bot))\b/,
+  )
+  if (!match) return null
+  const cleaned = cleanNameFragment(match[1], 7)
+  if (!cleaned || isGenericAgentName(cleaned)) return null
+  return cleaned
+}
+
 /** (3) `called` / `named` / quoted names. */
 function calledOrQuotedName(prompt: string): string | null {
   const clean = stripSecretsFromText(prompt)
@@ -306,7 +358,14 @@ function calledOrQuotedName(prompt: string): string | null {
   )
   if (called) {
     const cleaned = cleanNameFragment(called[1], 5)
-    if (cleaned && !/^(agent|bot|assistant|helper)$/i.test(cleaned)) {
+    // "called by this workflow" is prose, not a name: a candidate
+    // opening with a function word, or generic/workflow-derived,
+    // is rejected outright.
+    if (
+      cleaned &&
+      !/^(agent|bot|assistant|helper)$/i.test(cleaned) &&
+      !isGenericAgentName(withAgentSuffix(cleaned))
+    ) {
       return withAgentSuffix(cleaned)
     }
   }
@@ -333,7 +392,12 @@ function calledOrQuotedName(prompt: string): string | null {
  */
 export function extractExplicitName(prompt: string): string | null {
   const text = prompt ?? ''
-  return titleLineName(text) ?? buildSentenceName(text) ?? calledOrQuotedName(text)
+  const candidate =
+    titleLineName(text) ?? youAreName(text) ?? buildSentenceName(text) ?? calledOrQuotedName(text)
+  // Final guard: no extraction path may return a workflow-derived or
+  // generic name ("By This Workflow Agent", "Workflow Agent", …).
+  if (!candidate || isGenericAgentName(candidate)) return null
+  return candidate
 }
 
 /**

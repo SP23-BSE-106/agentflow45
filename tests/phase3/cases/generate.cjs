@@ -339,7 +339,7 @@ test('generate: an explicit empty selection stays scoped to no documents', async
   assert.strictEqual(rag.config.documentId, undefined)
 })
 
-test('generate: a rag node with no model config still ships as {topK: 3}', async () => {
+test('generate: a rag node with no model config ships with no stamped topK (inherits workspace)', async () => {
   llmFake.__setText(
     asDesign(DOC_DESIGN, {
       nodes: [
@@ -354,7 +354,7 @@ test('generate: a rag node with no model config still ships as {topK: 3}', async
   const { body } = await postGenerate(DOC_PROMPT)
   assert.strictEqual(body.source, 'ai', JSON.stringify(body))
   const rag = body.workflow.nodes.find((n) => n.type === 'rag')
-  assert.strictEqual(rag.config.topK, 3, JSON.stringify(rag))
+  assert.strictEqual(rag.config.topK, undefined, JSON.stringify(rag))
 })
 
 test('generate: unknown documentId is dropped and named, never emitted', async () => {

@@ -82,6 +82,22 @@ export async function POST(request: NextRequest) {
       )
     }
   } else {
+    // Env source spends the SERVER's key, so any signed-in user could
+    // burn operator quota one tiny call at a time. It is gated behind
+    // an explicit operator opt-in (merge round): without
+    // AGENTFLOW_ALLOW_ENV_KEY_TEST=1 only the user's own saved key can
+    // be tested here. The operator sets the flag where server-key
+    // checks from Settings are wanted.
+    if (process.env.AGENTFLOW_ALLOW_ENV_KEY_TEST !== '1') {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'Testing the server key from here is turned off. Save your own key for this service, then test that instead.',
+        },
+        { status: 403 },
+      )
+    }
     // Env: first set variable wins, same rule as the chain's firstEnv.
     let envKey: string | undefined
     for (const name of preset.envVars) {

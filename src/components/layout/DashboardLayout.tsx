@@ -10,6 +10,7 @@ import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { TrialBanner } from "@/components/billing/TrialBanner";
 import { ExpirationLockModal } from "@/components/billing/ExpirationLockModal";
 import { getUserInitials } from "@/lib/userDisplay";
+import { applyAccent } from "@/lib/appearance";
 import { Button } from "@/components/ui/Button";
 
 interface UserProfile {
@@ -38,27 +39,27 @@ export const SEARCHABLE_PAGES = [
   { title: "Dashboard", href: "/dashboard", keywords: "home overview workspace" },
   { title: "My Agents", href: "/dashboard/agents", keywords: "agents list saved" },
   { title: "Create Agent", href: "/dashboard/agents/create", keywords: "new build generate" },
-  { title: "Workflow Builder", href: "/workflow-builder", keywords: "canvas nodes graph editor" },
+  { title: "Agent Builder", href: "/workflow-builder", keywords: "canvas nodes graph editor" },
   { title: "Testing Sandbox", href: "/testing-sandbox", keywords: "test run trace execute" },
   { title: "Your Files", href: "/dashboard/rag", keywords: "files documents upload search knowledge" },
   { title: "Deployments", href: "/dashboard/deployment", keywords: "api keys endpoint deploy" },
-  { title: "Integrations", href: "/dashboard/integrations", keywords: "apps connect automation slack github" },
+  { title: "Integrations", href: "/dashboard/integrations", keywords: "apps connect agent slack github" },
   { title: "Execution Monitor", href: "/dashboard/analytics", keywords: "analytics monitoring runs latency metrics" },
   { title: "Templates", href: "/dashboard/templates", keywords: "templates marketplace presets" },
   // AF-020 (merge-3): Billing points at /dashboard/billing (usage vs
   // limits + payment). /dashboard/payment still exists for the trial
   // banner / lock modal links.
   { title: "Billing", href: "/dashboard/billing", keywords: "payment stripe subscription price plan usage limits" },
-  { title: "Teams", href: "/teams", keywords: "teams members share collaborate" },
   { title: "Profile", href: "/dashboard/profile", keywords: "account avatar email password" },
   { title: "Settings", href: "/dashboard/settings", keywords: "preferences configuration" },
+  { title: "Credentials", href: "/dashboard/credentials", keywords: "credentials logins passwords secrets vault" },
   { title: "Documentation", href: "/docs", keywords: "docs api reference help guide" },
 ];
 
 /**
  * Header titles, as data (Apple-fix M2, 2026-11-28): the old getPageTitle
  * fell back to "Dashboard" for every route it did not know — /dashboard/agents
- * and /teams included — so the top bar lied on most pages. Every route the
+ * included — so the top bar lied on most pages. Every route the
  * shell can show is listed here, longest match first; the fallback is only
  * for genuinely unknown routes. Short titles keep long names (e.g. "System
  * Analytics") from crowding the phone header. Exported so the phase-3 shell
@@ -75,13 +76,11 @@ export const PAGE_TITLES: Array<{ match: string; title: string; shortTitle: stri
   { match: "/dashboard/billing", title: "Billing", shortTitle: "Billing" },
   { match: "/dashboard/payment", title: "Payment", shortTitle: "Payment" },
   { match: "/dashboard/credentials", title: "Credentials", shortTitle: "Credentials" },
-  { match: "/dashboard/orchestrate", title: "Run helpers together", shortTitle: "Orchestrate" },
   { match: "/dashboard/profile", title: "Profile", shortTitle: "Profile" },
   { match: "/dashboard/settings", title: "Settings", shortTitle: "Settings" },
   { match: "/dashboard", title: "Overview", shortTitle: "Overview" },
-  { match: "/teams", title: "Teams", shortTitle: "Teams" },
   { match: "/testing-sandbox", title: "Testing Sandbox", shortTitle: "Sandbox" },
-  { match: "/workflow-builder", title: "Workflow Builder", shortTitle: "Builder" },
+  { match: "/workflow-builder", title: "Agent Builder", shortTitle: "Builder" },
   { match: "/docs", title: "Documentation", shortTitle: "Docs" },
 ];
 
@@ -120,8 +119,18 @@ export const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ child
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.settings?.appearance?.density === 'compact') setDensity('compact');
+        // Saved accent choice drives the --accent* CSS variables
+        // (globals.css [data-accent] blocks); unknown values resolve
+        // to the emerald default inside applyAccent.
+        applyAccent(data?.settings?.appearance?.accent);
       })
       .catch(() => undefined);
+    const onDensity = (e: Event) => {
+      const value = (e as CustomEvent).detail;
+      if (value === 'compact' || value === 'comfortable') setDensity(value);
+    };
+    window.addEventListener('agentflow:density', onDensity);
+    return () => window.removeEventListener('agentflow:density', onDensity);
   }, []);
 
   React.useEffect(() => {
@@ -163,6 +172,15 @@ export const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, []);
 
+  // Navigating closes the mobile drawer — it used to stay open over
+  // the page the user just picked. This hook MUST stay above the
+  // userLoading early return: hooks after a conditional return change
+  // order between renders and crash the whole dashboard (React #310,
+  // Zohaib's "Something went wrong" on /dashboard, 2026-12-17).
+  React.useEffect(() => {
+    setMobileNavOpen(false);
+  }, [pathname]);
+
   if (userLoading) {
     // Shell skeleton, not a bare "Loading…" (Apple-fix m12): the sidebar
     // and header chrome render at once, with a spinner in the content area.
@@ -187,10 +205,14 @@ export const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const trimmedSearch = searchQuery.trim().toLowerCase();
-  const searchMatches = trimmedSearch
-    ? SEARCHABLE_PAGES.filter((page) =>
-        `${page.title} ${page.keywords}`.toLowerCase().includes(trimmedSearch),
-      ).slice(0, 6)
+  // Every word must match somewhere, in any order — "agent create"
+  // finds Create Agent just as "create agent" does.
+  const searchTokens = trimmedSearch.split(/\s+/).filter(Boolean);
+  const searchMatches = searchTokens.length
+    ? SEARCHABLE_PAGES.filter((page) => {
+        const haystack = `${page.title} ${page.keywords}`.toLowerCase();
+        return searchTokens.every((token) => haystack.includes(token));
+      }).slice(0, 6)
     : [];
 
   return (
@@ -252,6 +274,11 @@ export const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ child
                     }
                   }}
                 />
+                {searchOpen && trimmedSearch && searchMatches.length === 0 && (
+                  <p className="absolute left-0 top-full mt-1 w-full z-50 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-muted">
+                    No page matches “{searchQuery.trim()}”.
+                  </p>
+                )}
                 {searchOpen && searchMatches.length > 0 && (
                   <ul className="absolute left-0 top-full mt-1 w-full z-50 rounded-md border border-border-strong bg-surface overflow-hidden">
                     {searchMatches.map((page) => (
@@ -325,6 +352,56 @@ export const DashboardLayout: React.FC<{ children: React.ReactNode }> = ({ child
             </div>
           </div>
         </header>
+        {/* Phone search: the header box is hidden below sm, which left
+            phones with no page search at all. Same state, own row. */}
+        <div className="relative border-b border-border px-4 py-2 sm:hidden">
+          <Search className="absolute left-7 top-1/2 -translate-y-1/2 icon-xs text-muted" />
+          <input
+            type="text"
+            placeholder="Search pages…"
+            aria-label="Search pages"
+            className="input w-full pl-9 pr-3 py-1.5 text-xs"
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSearchOpen(true);
+            }}
+            onFocus={() => setSearchOpen(true)}
+            onBlur={() => setSearchOpen(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && searchMatches.length > 0) {
+                e.preventDefault();
+                goToPage(searchMatches[0].href);
+              } else if (e.key === "Escape") {
+                setSearchOpen(false);
+              }
+            }}
+          />
+          {searchOpen && trimmedSearch && searchMatches.length === 0 && (
+            <p className="absolute left-4 right-4 top-full z-50 mt-1 rounded-md border border-border-strong bg-surface px-3 py-2 text-xs text-muted">
+              No page matches “{searchQuery.trim()}”.
+            </p>
+          )}
+          {searchOpen && searchMatches.length > 0 && (
+            <ul className="absolute left-4 right-4 top-full z-50 mt-1 overflow-hidden rounded-md border border-border-strong bg-surface">
+              {searchMatches.map((page) => (
+                <li key={page.href}>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      goToPage(page.href);
+                    }}
+                    className="w-full truncate px-3 py-2 text-left text-xs text-foreground hover:bg-[var(--row-hover)] transition-colors"
+                  >
+                    {page.title}
+                    <span className="ml-2 text-[10px] text-muted">{page.href}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
         <TrialBanner />
         <ExpirationLockModal />
         <main className={`flex-1 overflow-y-auto ${density === 'compact' ? 'p-4' : 'p-6'}`}>
