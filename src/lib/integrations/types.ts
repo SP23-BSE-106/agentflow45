@@ -49,6 +49,8 @@ export type IntegrationOperation = {
   paginated?: boolean
   /** The operation registers or sends through a webhook. */
   webhook?: boolean
+  /** Safe to retry after a 5xx/network failure (no duplicate side effect). */
+  idempotent?: boolean
 }
 
 /** What an adapter call returns: the provider's data, plus a page token
@@ -139,6 +141,9 @@ export type IntegrationConnectionStatus = {
   credentialId: string | null
   credentialName: string | null
   credentialType: string
+  /** True only when a real provider test passed for the stored fields. */
+  tested: boolean
+  testedAt: string | null
   /** OAuth2 is a real authorization-code flow only when an OAuth app
    *  is configured; otherwise users connect by saving their own token
    *  (BYOK), and this is false. Never faked. */

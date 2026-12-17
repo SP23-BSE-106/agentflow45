@@ -43,6 +43,9 @@ export type NodeDescription = {
   icon?: string;
   description?: string;
   webhooks?: boolean;
+  /** Registered so saved graphs still resolve/edit, but never offered
+   *  in the builder palette (a retired spelling of a current step). */
+  hidden?: boolean;
 };
 
 // name -> version -> description. Old workflows keep running on the version
@@ -158,7 +161,7 @@ export function listNodeTypes(group?: string): NodeDescription[] {
   const out: NodeDescription[] = [];
   for (const [name, versions] of byName) {
     const desc = versions.get(defaultVersion(name));
-    if (!desc) continue;
+    if (!desc || desc.hidden) continue;
     if (group === undefined || desc.group.includes(group)) out.push(desc);
   }
   out.sort((a, b) => a.displayName.localeCompare(b.displayName));

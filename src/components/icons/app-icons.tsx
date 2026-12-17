@@ -335,7 +335,8 @@ export function connectionForNode(
     case "Error Trigger":
       return { key: "error", label: "Error start · when a flow fails" };
     case "Execute Workflow Trigger":
-      return { key: "call-flow", label: "Called by another flow" };
+    case "Asked by another agent":
+      return { key: "call-flow", label: "Asked by another agent" };
     case "Code":
       return { key: "code", label: "Run code · a custom step" };
     case "Set":
@@ -355,7 +356,9 @@ export function connectionForNode(
     case "Respond To Webhook":
       return { key: "respond", label: "Reply to the link · send an answer back" };
     case "Execute Workflow":
-      return { key: "run-flow", label: "Run another flow" };
+    case "Ask another agent":
+    case "Ask a Teammate":
+      return { key: "run-flow", label: "Ask another agent" };
     default:
       return { key: "ai", label: "AI step" };
   }

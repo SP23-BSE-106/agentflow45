@@ -67,19 +67,30 @@ export default async function FormPage({
   }
 
   let definition = null
+  let loadFailed = false
   try {
     const db = await getDb()
     const agent = await db.collection('agents').findOne({ _id: new ObjectId(workflowId) })
     if (agent) definition = getFormDefinition(agent as unknown as Agent)
   } catch {
-    definition = null
+    // A server failure is not "the owner removed the form".
+    loadFailed = true
+  }
+
+  if (loadFailed) {
+    return (
+      <main className="mx-auto w-full max-w-[640px] px-6 py-12">
+        <h1>Form unavailable right now</h1>
+        <p className="text-[var(--muted)]">Something went wrong on our side. Please try this link again in a few minutes.</p>
+      </main>
+    )
   }
 
   if (!definition) {
     return (
       <main className="mx-auto w-full max-w-[640px] px-6 py-12">
         <h1>Form not available</h1>
-        <p className="text-[var(--muted)]">This workflow has no form to fill in. The owner may have removed its Form Trigger.</p>
+        <p className="text-[var(--muted)]">This agent has no form to fill in. The owner may have removed its form step.</p>
       </main>
     )
   }

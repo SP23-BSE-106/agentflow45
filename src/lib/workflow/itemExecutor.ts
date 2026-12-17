@@ -56,7 +56,8 @@ import { getDb } from '@/lib/mongo/mongo'
 import type { Agent } from '@/lib/mongo/agent'
 import { runWorkflow } from '@/lib/workflow/runWorkflow'
 import { checkAgentCallAllowed, noKeyFallbackForFailedStep, type AgentCallContext, type AskedAgent } from '@/lib/workflow/agentCall'
-import { runWorkflowNode, type HistoryTurn } from '@/lib/workflow/nodeRunner'
+import { runWorkflowNode, type HistoryTurn, type RunContext } from '@/lib/workflow/nodeRunner'
+import type { AgentFileScope } from '@/lib/rag/agentFileScope'
 import { chooseBranchEdge } from '@/lib/workflow/branching'
 import type { AgentKey, InferenceFailure } from '@/lib/llm'
 import type { WorkflowEdge, WorkflowGraph, WorkflowNode } from '@/lib/mongo/workflow'
@@ -117,6 +118,7 @@ import {
   waitForBackoff,
 } from '@/lib/orchestration/evaluator'
 import type { EnrichedSource } from '@/lib/rag/sources'
+import { NO_DOCUMENTS_MESSAGE, NO_RELEVANT_DOCUMENTS_MESSAGE } from '@/lib/rag/grounding'
 
 export type NodeItemResult = {
   nodeId: string
@@ -158,6 +160,10 @@ export type NodeItemResult = {
    */
   grounded?: boolean
   citationCheck?: { cited: string[]; invented: string[] }
+  /** Plain-words warnings the dispatcher returned for this node
+   * (Round 10: a nested agent's dead-key failover warning rides here
+   * into the parent run's warnings — named, never silent). */
+  warnings?: string[]
   /**
    * Critic evaluation (R1, item-executor branch — A11): the advisory
    * verdict on this node's generated output, mirroring
@@ -248,6 +254,8 @@ export type ItemRunContext = {
    * the introduction. Other node types ignore it.
    */
   greet?: boolean
+  /** Agent file scope for this run — rag/suggest read only these files. */
+  documentScope?: AgentFileScope
   vars?: Record<string, unknown>
   credentials?: Map<string, Record<string, unknown>>
   /** Live per-step stream (G6a): fires once per node result, after the
@@ -426,6 +434,18 @@ export async function executeWorkflowItems(
   const vars = { ...(graph.variables ?? {}), ...(ctx.vars ?? {}) }
   const nodeResults: NodeItemResult[] = []
   const sources: Array<{ text: string; similarity: number }> = []
+  // Connected agents (2026-12-17): ONE run context shared by every
+  // legacy/ask step in this walk — the same contract as the string
+  // executor. Before this, each legacy node got a fresh context, so a
+  // file search's retrieval outcome never reached the answer step,
+  // and an ask-another-agent step could not tell whether this
+  // agent's own documents had covered the question.
+  const sharedRunContext: RunContext = {
+    ...(ctx.documentScope ? { documentScope: ctx.documentScope } : {}),
+  }
+  // The user's original question for this run (the seed items), so
+  // answer/ask steps forward the real question, not the running state.
+  const originalQuestion = itemsToText(inputItems)
   // Live map of prior node outputs, shared with executors so `$node`
   // references resolve against nodes that already ran.
   const nodeOutputs: Record<string, { json: Record<string, unknown> }> = {}
@@ -447,7 +467,11 @@ export async function executeWorkflowItems(
       await db.collection('workflow_runs').insertOne({
         _id: new ObjectId(executionId),
         userId: ctx.userId,
+        kind: 'exec',
         agentId: ctx.agentId,
+        // Analytics/run history name the agent from the row; without
+        // this the item path grouped runs under a null name.
+        ...(ctx.agent?.name ? { agentName: ctx.agent.name } : {}),
         workflowId: ctx.workflowId,
         // Agent-to-agent (G1): this run's own parent link — the asking
         // run's id, carried on the incoming agentCall.
@@ -545,6 +569,18 @@ export async function executeWorkflowItems(
   // Agent-identity A3: the greeting instruction goes to the FIRST legacy
   // LLM node call of the run only. Consumed in runNodeOnce below.
   let greetRemaining = ctx.greet ?? false
+  // A throwing stream consumer (client disconnected) must never kill
+  // the run or leave its row 'running' forever.
+  const safeNodeStart = (n: { nodeId: string; name: string; type: string }) => {
+    try { ctx.onNodeStart?.(n) } catch { /* stream gone */ }
+  }
+  const safeNodeDone = (r: NodeItemResult) => {
+    try { safeNodeDone(r) } catch { /* stream gone */ }
+  }
+  // A Wait node pauses the run only after sibling branches already in
+  // flight have finished — returning immediately used to discard
+  // their queued work silently, and resume never re-ran it.
+  let pendingWait: { node: WorkflowNode; items: WorkflowItem[]; durationMs: number; resumeAt: Date; resumeKind: 'time' | 'webhook' | 'form' } | null = null
 
   const notifyChildrenSettled = (nodeId: string) => {
     for (const edge of outgoing.get(nodeId) ?? []) {
@@ -692,6 +728,9 @@ export async function executeWorkflowItems(
       if (fallback) return [itemFromText(fallback)]
       throw new Error(named)
     }
+    if (!result.output.trim()) {
+      throw new Error(`${result.agentName} returned an empty answer.`)
+    }
     return [itemFromText(result.output)]
   }
 
@@ -721,6 +760,7 @@ export async function executeWorkflowItems(
    */
   let lastLegacyGrounded: boolean | undefined
   let lastLegacyCitationCheck: NodeItemResult['citationCheck']
+  let lastLegacyWarnings: string[] | undefined
   /**
    * Agent-to-agent (Job 3, Phase 1, I3): the agent the most recent
    * default-sub-workflow call asked, set by defaultSubWorkflowRunner
@@ -737,7 +777,17 @@ export async function executeWorkflowItems(
     inputGroups?: Map<string, WorkflowItem[]>,
   ): Promise<ExecutorResult> => {
     const version = node.version ?? 1
-    if (LEGACY_TYPES.has(node.type)) {
+    // Connected agents: ask-another-agent steps (executeWorkflow, and
+    // the legacy ask spelling) delegate to the single dispatcher like
+    // legacy types, so question forwarding, own-documents-first
+    // skipping, and the merge context behave identically on both
+    // execution paths. An injected runSubWorkflow seam (tests) keeps
+    // the registry executor path for executeWorkflow.
+    const delegatesToDispatcher =
+      LEGACY_TYPES.has(node.type) ||
+      node.type === 'ask' ||
+      (node.type === 'executeWorkflow' && !ctx.runSubWorkflow)
+    if (delegatesToDispatcher) {
       const state = itemsToText(items)
       // Agent-identity A3: consume the greeting flag on the first LLM
       // node (attempts of that same node re-run without it — the
@@ -748,7 +798,7 @@ export async function executeWorkflowItems(
         node,
         userId: ctx.userId,
         input: state,
-        originalInput: state,
+        originalInput: originalQuestion || state,
         agent: ctx.agent,
         agentKey: ctx.agentKey,
         // B-M1/B-M5: the run's candidate list + shared dead-key set ride
@@ -766,6 +816,9 @@ export async function executeWorkflowItems(
         // run id so an 'ask' node can record its question + reply.
         // Other legacy node types ignore it.
         workflowRunId: executionId,
+        runContext: sharedRunContext,
+        agentCall: ctx.agentCall,
+        fromAgentId: ctx.agentId ?? ctx.workflowId,
       })
       // B-M4: the dispatcher's per-attempt records survive the throw
       // below (runNodeOnce throws on !ok) via this closure slot, so the
@@ -776,7 +829,42 @@ export async function executeWorkflowItems(
       lastLegacyStatus = result.status
       lastLegacyGrounded = result.grounded
       lastLegacyCitationCheck = result.citationCheck
+      lastLegacyWarnings = result.warnings
+      if (result.askedAgent) lastAskedAgent = result.askedAgent
       if (!result.ok) {
+        // Connected agents: a file search that found nothing relevant
+        // in THIS agent's documents is not the end of the run when an
+        // ask-another-agent step sits downstream — that step exists
+        // exactly for this case. Pass the question through (the
+        // retrieval outcome is already on the shared run context, so
+        // the ask step knows own documents did not cover it and the
+        // answer step merges instead of refusing). Without a
+        // downstream ask step, the failure stands exactly as before.
+        const downstreamAsksAgent = (() => {
+          const seen = new Set<string>()
+          const walk = (outgoing.get(node.id) ?? []).map((e) => e.target)
+          while (walk.length > 0) {
+            const id = walk.shift()!
+            if (seen.has(id)) continue
+            seen.add(id)
+            const target = byId.get(id)
+            if (!target) continue
+            if (target.type === 'executeWorkflow' || target.type === 'ask') return true
+            for (const e of outgoing.get(id) ?? []) walk.push(e.target)
+          }
+          return false
+        })()
+        if (
+          node.type === 'rag' &&
+          downstreamAsksAgent &&
+          (result.error === NO_RELEVANT_DOCUMENTS_MESSAGE ||
+            result.error === NO_DOCUMENTS_MESSAGE)
+        ) {
+          lastLegacyStatus = 'skipped'
+          lastLegacySummary =
+            'Own documents did not cover this question — asking the connected agent.'
+          return { items }
+        }
         throw new Error(result.error ?? result.summary)
       }
       // A RAG node's grounded sources ride along, exactly as the string
@@ -841,6 +929,21 @@ export async function executeWorkflowItems(
 
   const routeOutputs = (node: WorkflowNode, outputs: Record<string, WorkflowItem[]>) => {
     const edges = outgoing.get(node.id) ?? []
+    // Round 10 (live stuck-join bug): a child on an edge this node did
+    // NOT take must still be accounted at its join barrier. Before
+    // this, a join whose one parent was a Route/condition that took
+    // the other branch waited forever for that parent to "arrive" —
+    // Consult/Combine/Return never ran and the run reported stuck.
+    // Untaken-edge children get a settled-only job (no items): the
+    // barrier counts the parent as accounted, the join runs on the
+    // branch that did arrive, and a join fed by NO taken branch
+    // settles without running (empty merged input, below).
+    const notifyUntaken = (taken: ReadonlySet<string>) => {
+      for (const edge of edges) {
+        if (taken.has(edge.id)) continue
+        queue.push({ nodeId: edge.target, items: [], sourceId: node.id, outputName: null, settledOnly: true })
+      }
+    }
     // A Condition — or a registry `if` — node emits { true: items, false: [] }
     // (or the reverse), so the taken branch is decided by the one shared
     // rule in branching.ts — never by the generic label routing below, which
@@ -862,9 +965,11 @@ export async function executeWorkflowItems(
           outputName,
         })
       }
+      notifyUntaken(new Set(chosen ? [chosen.id] : []))
       return
     }
     const outputNames = Object.keys(outputs)
+    const takenHere = new Set<string>()
     for (const edge of edges) {
       const label = String(edge.label ?? '').trim().toLowerCase()
       let outputName: string | null = null
@@ -879,6 +984,7 @@ export async function executeWorkflowItems(
         continue
       }
       takenEdges.add(edge.id)
+      takenHere.add(edge.id)
       queue.push({
         nodeId: edge.target,
         items: outputs[outputName] ?? [],
@@ -886,6 +992,7 @@ export async function executeWorkflowItems(
         outputName,
       })
     }
+    notifyUntaken(takenHere)
   }
 
   while ((queue.length > 0 || pendingLoops.length > 0) && !stopped) {
@@ -906,6 +1013,13 @@ export async function executeWorkflowItems(
     }
     if (++jobsProcessed > MAX_JOBS) {
       runStatus = 'error'
+      const stuckNode = byId.get(queue[0]?.nodeId ?? '')
+      nodeResults.push({
+        nodeId: stuckNode?.id ?? '', name: stuckNode?.name ?? 'workflow',
+        type: stuckNode?.type ?? 'workflow', ok: false, durationMs: 0,
+        items: [], error: `Workflow exceeded ${MAX_JOBS} node executions and was stopped.`,
+      })
+      stopped = true
       break
     }
     const job = queue.shift()!
@@ -920,7 +1034,13 @@ export async function executeWorkflowItems(
     const nodeParents = parents.get(job.nodeId) ?? new Set<string>()
     if (job.sourceId) {
       const bySource = arrived.get(job.nodeId) ?? new Map<string, WorkflowItem[]>()
-      bySource.set(job.sourceId, job.items)
+      // A settled-only notification (untaken branch / settled parent)
+      // must never erase items the same parent already delivered on a
+      // taken edge to this join — keep whichever arrival has items.
+      const prior = bySource.get(job.sourceId)
+      if (!prior || prior.length === 0 || job.items.length > 0) {
+        bySource.set(job.sourceId, job.items)
+      }
       arrived.set(job.nodeId, bySource)
       const sources = arrivedSources.get(job.nodeId) ?? new Set<string>()
       sources.add(job.sourceId)
@@ -951,7 +1071,7 @@ export async function executeWorkflowItems(
     const started = Date.now()
     // Live per-step stream (G6a): the node starts now — the matching
     // onNodeDone call below resolves it.
-    ctx.onNodeStart?.({ nodeId: node.id, name: node.name, type: node.type })
+    safeNodeStart({ nodeId: node.id, name: node.name, type: node.type })
     let result: ExecutorResult
     let nodeError: string | undefined
     // R2 (A11): per-attempt provider records accumulate across
@@ -974,9 +1094,27 @@ export async function executeWorkflowItems(
       const configuredMaxTries =
         config.maxTries === undefined || config.maxTries === null
           ? undefined
-          : Math.max(1, Math.floor(Number(config.maxTries)) || 1)
-      const maxAttempts = configuredMaxTries ?? 1 + DEFAULT_RETRY_POLICY.maxRetries
-      const waitBetweenTries = Math.max(0, Number(config.waitBetweenTries ?? 0) || 0)
+          : Math.min(3, Math.max(1, Math.floor(Number(config.maxTries)) || 1))
+      // Whole-agent / ask nodes are never auto-retried: a retry would
+      // duplicate the child run / teammate conversation.
+      const neverRetry = node.type === 'executeWorkflow' || node.type === 'ask'
+      // Auto-retry (no explicit maxTries) only for read-only provider
+      // nodes. Re-running a side-effecting node (HTTP POST, integration
+      // send, code) after a timeout can duplicate the side effect —
+      // the first attempt may have landed. An explicit maxTries is the
+      // owner's opt-in and is honoured for any node type.
+      const autoRetryable = node.type === 'llm' || node.type === 'rag'
+      const maxAttempts = neverRetry
+        ? 1
+        : configuredMaxTries !== undefined
+          ? Math.min(3, configuredMaxTries)
+          : autoRetryable
+            ? 1 + DEFAULT_RETRY_POLICY.maxRetries
+            : 1
+      const waitBetweenTries = Math.min(
+        60_000,
+        Math.max(0, Number(config.waitBetweenTries ?? 0) || 0),
+      )
       // Backoff between retry attempts: the node's own wait when
       // configured, else the policy backoff.
       const backoffMs =
@@ -991,6 +1129,7 @@ export async function executeWorkflowItems(
       lastLegacyStatus = undefined
       lastLegacyGrounded = undefined
       lastLegacyCitationCheck = undefined
+      lastLegacyWarnings = undefined
       // Job 3, Phase 1: same freshness rule for the asked-agent record.
       lastAskedAgent = undefined
       let attemptResult: ExecutorResult | undefined
@@ -1031,56 +1170,29 @@ export async function executeWorkflowItems(
 
     const durationMs = Date.now() - started
 
-    // ── Wait: persist the run and pause. ─────────────────────────────
+    // ── Wait: pause after in-flight sibling branches finish. ───────
     if (!nodeError && result.wait) {
-      const waitResult: NodeItemResult = {
-        nodeId: node.id,
-        name: node.name,
-        type: node.type,
-        ok: true,
-        durationMs,
-        items: mergedInput,
-      }
-      nodeResults.push(waitResult)
-      ctx.onNodeDone?.(waitResult)
-      try {
-        await saveWaitingExecution({
-          executionId,
-          workflowId: ctx.workflowId ?? '',
-          userId: ctx.userId,
-          nodeId: node.id,
-          resumeAt: result.wait.resumeAt,
-          resumeKind: result.wait.resumeKind,
-          state: {
-            graph,
-            items: mergedInput,
-            nodeResults: [...nodeResults],
-            vars,
-          },
-        })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Wait state could not be saved.'
-        // Push first so finishRun stores this failed step too — the run
-        // record must name the failure, not just the returned result.
-        nodeResults.push({
+      if (pendingWait) {
+        nodeError =
+          'Two Wait nodes were reached in one run; only one pause can be saved, so the run was stopped instead of silently dropping a branch.'
+      } else {
+        const waitResult: NodeItemResult = {
           nodeId: node.id,
           name: node.name,
           type: node.type,
-          ok: false,
+          ok: true,
           durationMs,
-          items: [],
-          error: message,
-        })
-        await finishRun('error', [])
-        return {
-          output: [],
-          nodeResults,
-          status: 'error',
-          sources,
+          items: mergedInput,
         }
+        nodeResults.push(waitResult)
+        safeNodeDone(waitResult)
+        pendingWait = { node, items: mergedInput, durationMs, resumeAt: result.wait.resumeAt, resumeKind: result.wait.resumeKind }
+        completed.add(node.id)
+        settled.add(node.id)
+        // Downstream of the Wait node is NOT notified: it runs on
+        // resume, not now. Sibling branches already queued keep going.
+        continue
       }
-      await finishRun('waiting', [])
-      return { output: [], nodeResults, status: 'waiting', sources }
     }
 
     // ── Split In Batches loop guard: a downstream join with a parent
@@ -1112,11 +1224,11 @@ export async function executeWorkflowItems(
         durationMs,
         items: [],
         error: nodeError,
-        ...(LEGACY_TYPES.has(node.type) && lastLegacySummary ? { summary: lastLegacySummary } : {}),
-        ...(LEGACY_TYPES.has(node.type) && lastLegacyStatus ? { status: lastLegacyStatus } : {}),
+        ...((LEGACY_TYPES.has(node.type) || node.type === 'ask' || node.type === 'executeWorkflow') && lastLegacySummary ? { summary: lastLegacySummary } : {}),
+        ...((LEGACY_TYPES.has(node.type) || node.type === 'ask' || node.type === 'executeWorkflow') && lastLegacyStatus ? { status: lastLegacyStatus } : {}),
         // Job 3, Phase 1 (I3): an executeWorkflow step that ran B
         // carries the asked agent (name + child run id) on its result.
-        ...(node.type === 'executeWorkflow' && lastAskedAgent ? { askedAgent: lastAskedAgent } : {}),
+        ...((node.type === 'executeWorkflow' || node.type === 'ask') && lastAskedAgent ? { askedAgent: lastAskedAgent } : {}),
         // B-M4: the attempts the node actually tried (provider + status
         // + last-4), so the trace names what failed instead of only the
         // joined message string. Accumulated across attempts (R2): a
@@ -1128,7 +1240,7 @@ export async function executeWorkflowItems(
         ...(LEGACY_TYPES.has(node.type) && lastLegacyCitationCheck ? { citationCheck: lastLegacyCitationCheck } : {}),
       }
       nodeResults.push(failedResult)
-      ctx.onNodeDone?.(failedResult)
+      safeNodeDone(failedResult)
       completed.add(node.id)
       settled.add(node.id)
       if (onError === 'stop') {
@@ -1204,8 +1316,15 @@ export async function executeWorkflowItems(
           itemsToText(mergedInput),
           0,
           {
-            agentKey: ctx.agentKey,
-            agentKeys: ctx.agentKeys,
+            ...(ctx.agentKey?.source === 'caller' ? { agentKey: ctx.agentKey } : {}),
+            // Critic chain: explicit caller key, else the critic's own
+            // resolution in the evaluator; when the critic has none
+            // stored, the run's full candidate list rides along so a
+            // dead first key fails over to the owner's other saved
+            // keys (Round 10), named in the trace — never env keys.
+            ...(!critic && ctx.agentKeys?.length
+              ? { agentKeys: ctx.agentKeys }
+              : {}),
             deadKeys: ctx.deadKeys,
             ...(sources.length > 0
               ? {
@@ -1237,8 +1356,8 @@ export async function executeWorkflowItems(
       durationMs,
       items: primaryItems,
       // B-M4: a success after failover still names the failed attempts.
-      ...(LEGACY_TYPES.has(node.type) && lastLegacySummary ? { summary: lastLegacySummary } : {}),
-      ...(LEGACY_TYPES.has(node.type) && lastLegacyStatus ? { status: lastLegacyStatus } : {}),
+      ...((LEGACY_TYPES.has(node.type) || node.type === 'ask' || node.type === 'executeWorkflow') && lastLegacySummary ? { summary: lastLegacySummary } : {}),
+      ...((LEGACY_TYPES.has(node.type) || node.type === 'ask' || node.type === 'executeWorkflow') && lastLegacyStatus ? { status: lastLegacyStatus } : {}),
       // B-M4, accumulated across attempts (R2): a success after a
       // retry still names the failed attempts, like the string
       // executor's attemptFailures.
@@ -1247,6 +1366,7 @@ export async function executeWorkflowItems(
       // answer step carries its verdict into the trace.
       ...(LEGACY_TYPES.has(node.type) && lastLegacyGrounded !== undefined ? { grounded: lastLegacyGrounded } : {}),
       ...(LEGACY_TYPES.has(node.type) && lastLegacyCitationCheck ? { citationCheck: lastLegacyCitationCheck } : {}),
+      ...((LEGACY_TYPES.has(node.type) || node.type === 'ask' || node.type === 'executeWorkflow') && lastLegacyWarnings?.length ? { warnings: lastLegacyWarnings } : {}),
       // R1 (A11): the critic's advisory verdict on this node's
       // generated output, when it was evaluated.
       ...(evaluation ? { evaluation } : {}),
@@ -1255,13 +1375,13 @@ export async function executeWorkflowItems(
       // teammate that replied). Legacy nodes never set result.summary —
       // theirs rides the lastLegacy* slots above — so this spread can
       // never double-report.
-      ...(!LEGACY_TYPES.has(node.type) && result.summary ? { summary: result.summary } : {}),
+      ...(!LEGACY_TYPES.has(node.type) && node.type !== 'ask' && node.type !== 'executeWorkflow' && result.summary ? { summary: result.summary } : {}),
       // Job 3, Phase 1 (I3): an executeWorkflow step that ran B carries
       // the asked agent (name + child run id) on its result.
-      ...(node.type === 'executeWorkflow' && lastAskedAgent ? { askedAgent: lastAskedAgent } : {}),
+      ...((node.type === 'executeWorkflow' || node.type === 'ask') && lastAskedAgent ? { askedAgent: lastAskedAgent } : {}),
     }
     nodeResults.push(nodeResult)
-    ctx.onNodeDone?.(nodeResult)
+    safeNodeDone(nodeResult)
     if (primaryItems.length > 0) {
       nodeOutputs[node.name] = { json: primaryItems[0].json }
     }
@@ -1288,7 +1408,7 @@ export async function executeWorkflowItems(
           error: `Split In Batches exceeded ${MAX_LOOP_PASSES} passes.`,
         }
         nodeResults.push(loopGuardResult)
-        ctx.onNodeDone?.(loopGuardResult)
+        safeNodeDone(loopGuardResult)
         stopped = true
         break
       }
@@ -1311,6 +1431,56 @@ export async function executeWorkflowItems(
     settleUnreachable()
   }
 
+  // ── Deferred Wait: sibling branches are done, now pause for real. ──
+  if (pendingWait && runStatus !== 'error') {
+    const waitNode = pendingWait.node
+    try {
+      await saveWaitingExecution({
+        executionId,
+        workflowId: ctx.workflowId ?? '',
+        userId: ctx.userId,
+        nodeId: waitNode.id,
+        resumeAt: pendingWait.resumeAt,
+        resumeKind: pendingWait.resumeKind,
+        state: { graph, items: pendingWait.items, nodeResults: [...nodeResults], vars },
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Wait state could not be saved.'
+      nodeResults.push({
+        nodeId: waitNode.id, name: waitNode.name, type: waitNode.type,
+        ok: false, durationMs: pendingWait.durationMs, items: [], error: message,
+      })
+      await finishRun('error', [])
+      return { output: [], nodeResults, status: 'error', sources }
+    }
+    await finishRun('waiting', [])
+    return { output: [], nodeResults, status: 'waiting', sources }
+  }
+
+  // ── Stuck graph: nodes that never ran and were never settled
+  // (a cycle, or a join whose parents can never all arrive) used to
+  // drain the queue and report success with their work silently
+  // skipped. That is an error, named.
+  if (!stopped && runStatus !== 'error') {
+    const stuck = nodes.filter((n) => {
+      if (completed.has(n.id) || settled.has(n.id)) return false
+      const nodeParents = parents.get(n.id) ?? new Set<string>()
+      // Blocked on a parent that also never ran (cycle / dead join),
+      // or an entry that never seeded. On resume, pre-pause entry
+      // nodes legitimately have no result and are not stuck.
+      if ([...nodeParents].some((pid) => !completed.has(pid) && !settled.has(pid))) return true
+      return nodeParents.size === 0 && !ctx.resume
+    })
+    if (stuck.length > 0) {
+      runStatus = 'error'
+      nodeResults.push({
+        nodeId: stuck[0].id, name: stuck[0].name, type: stuck[0].type,
+        ok: false, durationMs: 0, items: [],
+        error: `These steps never ran — the workflow is stuck (a cycle or a join that can never complete): ${stuck.map((n) => n.name).join(', ')}.`,
+      })
+    }
+  }
+
   let output =
     terminalOutput.length > 0
       ? terminalOutput
@@ -1328,7 +1498,27 @@ export async function executeWorkflowItems(
   // which must not shadow the answer the output node already produced.
   const answerItems =
     [...nodeResults].reverse().find((step) => step.type === 'output' && step.ok)?.items ?? output
-  const { warnings, partialSuccess } = collectStepWarnings(nodeResults, itemsToText(answerItems))
+  const { warnings: stepWarnings, partialSuccess } = collectStepWarnings(nodeResults, itemsToText(answerItems))
+  const warnings = [
+    ...stepWarnings,
+    // Round 10: dispatcher warnings per node (nested dead-key
+    // failover named by the child run) surface on the parent run.
+    ...nodeResults.flatMap((step) => step.warnings ?? []),
+    ...nodeResults
+      .filter(
+        (step) =>
+          step.ok &&
+          typeof step.summary === 'string' &&
+          (step.summary.startsWith('Warning:') || step.summary.includes('key failed')),
+      )
+      .map((step) => step.summary as string),
+    ...nodeResults
+      .filter((step) => step.evaluation && step.evaluation.passed === false)
+      .map(
+        (step) =>
+          `The critic asked for a revision on "${step.name}": ${step.evaluation?.feedback.join('; ') ?? ''}`,
+      ),
+  ]
   if (partialSuccess) {
     runStatus = 'success'
     if (itemsToText(output).trim().length === 0) output = answerItems

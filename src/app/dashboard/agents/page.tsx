@@ -29,7 +29,14 @@ const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
   groq: "Groq",
   gemini: "Gemini",
+  google: "Google Gemini",
   cohere: "Cohere",
+  openrouter: "OpenRouter",
+  nvidia: "NVIDIA",
+  huggingface: "Hugging Face",
+  moonshot: "Moonshot",
+  grok: "Grok",
+  custom: "Custom provider",
 };
 
 function formatDate(d: Date | string) {
@@ -133,8 +140,9 @@ function PersonaSection({
     setNotice(null);
     setSaveError(null);
     try {
-      const body: { systemPrompt: string; role?: string } = { systemPrompt: draft };
-      if (role) body.role = role;
+      // Role is sent every time: "" clears the job server-side instead
+      // of silently keeping the old one while saying "Saved".
+      const body: { systemPrompt: string; role: string } = { systemPrompt: draft, role };
       const res = await fetch(`/api/agents/${agent._id}`, {
         method: "PATCH",
         credentials: "include",
@@ -144,9 +152,9 @@ function PersonaSection({
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Saving did not work.");
       onAgentUpdated(data as AgentRow);
-      setNotice("Saved. This agent will now act this way when it answers.");
+      setNotice(`Saved. ${agent.name} will now act this way when it answers.`);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Saving did not work.");
+      setSaveError(err instanceof Error ? err.message : `Saving ${agent.name} did not work.`);
     } finally {
       setSaving(false);
     }
@@ -489,7 +497,7 @@ export default function AgentsPage() {
     try {
       const result = await toggleAgentStatus(agent._id, agent.status);
       if (!result.ok) {
-        setError(result.message);
+        setError(`${agent.name}: ${result.message}`);
         return;
       }
       const next = result.status;
@@ -512,7 +520,7 @@ export default function AgentsPage() {
     try {
       const result = await publishAgent(agent._id);
       if (!result.ok) {
-        setError(result.message);
+        setError(`${agent.name}: ${result.message}`);
         return;
       }
       handleAgentUpdated({
@@ -569,6 +577,7 @@ export default function AgentsPage() {
 
   // ── Delete agent ────────────────────────────────────────────────────────
   const handleDelete = async (id: string) => {
+    const agentName = agents.find((a) => a._id === id)?.name ?? "That agent";
     if (deleteConfirm !== id) {
       setDeleteConfirm(id);
       return;
@@ -580,10 +589,10 @@ export default function AgentsPage() {
         method: "DELETE",
         credentials: 'include',
       });
-      if (!res.ok) throw new Error("Delete failed.");
+      if (!res.ok) throw new Error(`Deleting ${agentName} failed.`);
       setAgents((prev) => prev.filter((a) => a._id !== id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete.");
+      setError(err instanceof Error ? err.message : `Failed to delete ${agentName}.`);
     } finally {
       setDeleting(null);
     }
@@ -693,7 +702,7 @@ export default function AgentsPage() {
         )}
 
         {/* Agents list — ruled rows, not cards */}
-        {!loading && !error && agents.length > 0 && (
+        {!loading && agents.length > 0 && (
           <>
             {/* Summary line */}
             <p className="text-xs text-[var(--muted)]">
@@ -749,7 +758,7 @@ export default function AgentsPage() {
                           {agent.role && (
                             <span className="flex items-center gap-1">
                               <Shield className="h-3 w-3 text-[var(--accent)]" />
-                              {agent.role}
+                              {roleLabel(agent.role)}
                             </span>
                           )}
                           {agent.llmProvider && (

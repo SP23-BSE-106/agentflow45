@@ -6,12 +6,12 @@ import { ArrowRight, Blocks, BookOpen, Check, ChevronRight, Code2, Headphones, M
 
 import { PublicLayout } from "@/components/layout/PublicLayout";
 
-/** Number of steps in the builder's unified palette (AF-005, M2;
- *  MERGE-2: 21 registry node types (src/lib/nodes/index.ts: 17 core +
- *  4 integrations) + the 2 classic steps with no registry description
- *  (LLM Node, RAG Node). Mirrored here as a literal so the landing
- *  page keeps its bundle free of the editing engine. */
-const CANVAS_NODE_TYPE_COUNT = 23;
+/** Number of step kinds in the builder's palette: 116 registry types
+ *  (src/lib/nodes/index.ts: 16 listed core + 100 app integrations)
+ *  plus the 2 classic steps (LLM Node, RAG Node) the palette also offers.
+ *  Mirrored here as a literal so the landing page keeps its bundle
+ *  free of the editing engine — update the two together. */
+const CANVAS_NODE_TYPE_COUNT = 118;
 
 /** The hero manifest: one sample workflow's steps and permissions, shown as
  *  a ruled document. Every row is a fact about how AgentFlow runs a workflow;
@@ -19,7 +19,7 @@ const CANVAS_NODE_TYPE_COUNT = 23;
  *  plain words: "a link that starts a workflow" is a webhook, "search your
  *  files" is RAG retrieval. */
 const MANIFEST_ROWS: { scope: string; decision: "ALLOW" | "DENY" }[] = [
-  { scope: "step: a link that starts a workflow", decision: "ALLOW" },
+  { scope: "step: a link that starts an agent", decision: "ALLOW" },
   { scope: "step: pick the best AI model for the job", decision: "ALLOW" },
   { scope: "step: search your files", decision: "ALLOW" },
   { scope: "step: show the answer", decision: "ALLOW" },
@@ -34,14 +34,14 @@ export default function LandingPage() {
   // catalogue, the configured providers and the trial length are all
   // inspectable in the repo, so a reviewer can check every number.
   // Every figure here is a fact about the build rather than a marketing number.
-  // CANVAS_NODE_TYPE_COUNT mirrors the unified palette (21 registry +
-  // 2 classic); it is kept literal so the landing page does not pull
+  // CANVAS_NODE_TYPE_COUNT mirrors the palette (116 registry types + 2 classic steps);
+  // it is kept literal so the landing page does not pull
   // the whole editing engine into its bundle — update the two together.
   const stats = [
     { label: "Steps to pick from", value: String(CANVAS_NODE_TYPE_COUNT) },
-    { label: "AI providers", value: "4" },
+    { label: "AI providers", value: "10" },
     { label: "Free trial", value: "90 days" },
-    { label: "Price after trial", value: "$19 once" },
+    { label: "Pro, 30 days", value: "$19 once" },
   ];
 
   const features = [
@@ -53,12 +53,12 @@ export default function LandingPage() {
     {
       icon: MessageSquareText,
       title: "Describe it in plain words",
-      desc: "Describe the team you want in plain English. AgentFlow turns your words into a working set of steps.",
+      desc: "Describe the agent you want in plain English. AgentFlow turns your words into a working set of steps.",
     },
     {
       icon: Play,
       title: "Try it live",
-      desc: "Chat with your workflow and watch each step report what it did, with the sources it used attached.",
+      desc: "Chat with your agent and watch each step report what it did, with the sources it used attached.",
     },
     {
       icon: Share2,
@@ -72,15 +72,22 @@ export default function LandingPage() {
     },
   ];
 
+  // Billing truth (src/lib/billing/plans.ts): two plans only. Free is
+  // the trial tier — the 90-day trial is a time-box on Free, with the
+  // Free caps below, not "full access". Pro is $19 one-time for 30
+  // days. There is no Enterprise plan or checkout; the third card is
+  // a contact-us enquiry only and says so (merge round).
   const pricing = [
     {
-      name: "Free Trial",
+      name: "Free",
       price: "$0",
-      period: "90 days",
+      period: "90-day trial",
       highlight: false,
       features: [
-        "90 days of full access",
-        "AI workflows",
+        "90-day trial on the Free plan",
+        "100 agent runs a month",
+        "Up to 10 agents",
+        "Up to 25 files in your knowledge base",
         "Drag-and-drop builder",
         "Search your files",
         "Community help",
@@ -92,20 +99,24 @@ export default function LandingPage() {
       period: "one-time",
       highlight: true,
       features: [
-        "Everything in the free trial",
         "30 days of Pro access per purchase",
         "Renew manually; no automatic billing",
-        "Run your workflows",
+        "5,000 agent runs a month",
+        "Up to 100 agents",
+        "Up to 500 files in your knowledge base",
+        "Connect agents: one agent can ask another",
         "Pay safely by card (Stripe)",
         "Use it from your own apps",
       ],
     },
     {
-      name: "Enterprise",
+      name: "Larger limits",
       price: "Custom",
       period: "",
       highlight: false,
       features: [
+        "No separate Enterprise plan or checkout",
+        "Talk to us about larger limits",
         "Custom steps & connections",
         "Community help",
       ],
@@ -123,15 +134,16 @@ export default function LandingPage() {
             <div>
               <p className="mb-6 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.09em] text-[var(--muted)]">
                 <span className="lamp lamp-ok" aria-hidden />
-                AI helpers that work together
+                Agents that can ask each other
               </p>
               <h1 className="mb-4 text-4xl font-semibold leading-[1.08] tracking-[-0.025em] sm:text-5xl">
-                Build your own AI team, without writing code.
+                Build your own AI agents, without writing code.
               </h1>
               <p className="mb-8 max-w-[54ch] text-base leading-relaxed text-[var(--muted)] sm:text-lg">
-                Tell AgentFlow what you want done. It turns your words into a
-                team of AI helpers that work through the steps together.
-                Start with one step, then add more.
+                Tell AgentFlow what you want done. It turns your words into an
+                agent that works through the steps — and when its own
+                documents do not cover a question, it can ask another of
+                your agents and reply with one complete answer.
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <Link href="/dashboard" className="btn btn-primary">
@@ -165,14 +177,14 @@ export default function LandingPage() {
             <div
               className="self-start rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] font-mono text-[13px]"
               role="img"
-              aria-label="Sample workflow manifest for the help-desk helper workflow: its steps and link access are allowed, other workspaces and passwords are denied."
+              aria-label="Sample agent manifest for the help-desk helper agent: its steps and link access are allowed, other workspaces and passwords are denied."
             >
               <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface-2)] px-4 py-2 font-sans text-[11px] font-semibold uppercase tracking-[0.09em] text-[var(--muted)]">
-                <span className="min-w-0 truncate">Your workflow, on one page</span>
+                <span className="min-w-0 truncate">Your agent, on one page</span>
                 <span className="shrink-0">Sample</span>
               </div>
               <p className="px-4 pb-1 pt-3 font-semibold text-[var(--text)]">
-                workflow: help-desk helper
+                agent: help-desk helper
               </p>
               <ul className="list-none p-0">
                 {MANIFEST_ROWS.map((row) => (
@@ -202,7 +214,7 @@ export default function LandingPage() {
 
           {/* PROVIDER STRIP */}
           <div className="flex flex-wrap gap-x-12 gap-y-2 overflow-hidden border-y border-[var(--border)] py-5">
-            {["OpenRouter", "NVIDIA", "Hugging Face", "Moonshot"].map((name) => (
+            {["OpenRouter", "NVIDIA", "Hugging Face", "Moonshot", "Google Gemini", "OpenAI", "Groq", "Grok (xAI)", "Anthropic", "Cohere"].map((name) => (
               <span
                 key={name}
                 className="font-mono text-xs font-semibold uppercase tracking-[0.09em] text-[var(--muted)]"
@@ -251,7 +263,7 @@ export default function LandingPage() {
                   n: "02",
                   icon: Play,
                   title: "Try it out",
-                  body: "Chat with your workflow. Each message shows a step-by-step record of what each step did.",
+                  body: "Chat with your agent. Each message shows a step-by-step record of what each step did.",
                 },
                 {
                   n: "03",
@@ -290,39 +302,39 @@ export default function LandingPage() {
               {[
                 {
                   icon: Headphones,
-                  name: "Customer Support Helper",
+                  name: "Support Triage",
                   category: "Customer Service",
-                  desc: "Searches your support notes, drafts a reply, and passes hard cases to a person.",
+                  desc: "Reads a customer message, searches your support documents for the answer, and drafts a grounded reply.",
                 },
                 {
                   icon: Megaphone,
-                  name: "New-Customer Helper",
+                  name: "Lead Capture to Sheet",
                   category: "Marketing",
-                  desc: "Fills in details about new customers, scores how interested they are, and writes a welcome message.",
+                  desc: "Takes a new lead, tidies the details, and appends a row to your leads spreadsheet.",
                 },
                 {
                   icon: Code2,
-                  name: "Code Reviewer",
+                  name: "Code Review",
                   category: "Developer Tools",
-                  desc: "Spots secrets and security problems in code and writes review notes.",
+                  desc: "Reads a code change, reviews it for problems, and writes the findings as a short summary.",
                 },
                 {
                   icon: Scale,
-                  name: "Contract Questions",
-                  category: "Legal & Compliance",
-                  desc: "Answers questions about contracts with quotes, and flags risky clauses.",
+                  name: "Research Brief",
+                  category: "Business Intelligence",
+                  desc: "Searches your documents for a topic and writes a short brief with what it found.",
                 },
                 {
                   icon: ServerCog,
-                  name: "Incident Write-Up",
-                  category: "DevOps",
-                  desc: "Sums up what happened and writes a blame-free list of next steps.",
+                  name: "Approval Flow",
+                  category: "Approvals",
+                  desc: "Takes a request, works out what it is asking for, and drafts it ready for a person to approve.",
                 },
                 {
                   icon: TrendingUp,
-                  name: "Feedback Sorter",
+                  name: "Channel Digest",
                   category: "Growth",
-                  desc: "Groups feedback, labels the problems, and drafts what to fix first.",
+                  desc: "Reads recent messages from a Slack channel and writes a short digest of what happened.",
                 },
               ].map((t) => (
                 <div key={t.name} className="flex gap-3 border-t border-[var(--border)] py-4">

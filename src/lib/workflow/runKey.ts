@@ -194,6 +194,13 @@ export async function resolveRunAgentKeys(
     }
     // 4. Every other stored key, in registry PRESET_ORDER. A Custom
     // row without a baseUrl can never run, so it is not a candidate.
+    // This sweep applies to EVERY run — top-level, nested agent call,
+    // ask/teammate, critic (Round 10, live connected-agent bug): a helper whose
+    // own provider key is dead (OpenRouter out of credits) fails over
+    // to the owner's other saved Settings keys, exactly as a standalone
+    // run of the same agent does. Substitution is never silent:
+    // chatCompletion names the dead key in failures/warnings, and env
+    // keys still never answer when any user key is configured.
     for (const provider of PRESET_ORDER) {
       const stored = await loadStoredKeyRow(db, userId, provider)
       if (!stored) continue

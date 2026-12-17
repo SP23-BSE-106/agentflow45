@@ -1,66 +1,89 @@
 /**
- * Integration SDK — connection status (AF-011).
+ * Integration SDK — connection status.
  *
- * One user's connection to a provider is one saved credential row of
- * the adapter's type, scoped to that provider (L1): rows carry an
- * optional `providerId`, so two providers sharing a credential type
- * (e.g. dropbox and box, both `apiToken`) keep separate rows —
- * connecting one no longer re-points the other's status, and
- * disconnecting one no longer deletes the other's row. A provider
- * resolves to its own row first, then to a provider-less (legacy)
- * row, and — for `googleOAuth2` only — to any row of the type, since
- * one Google account authorises Gmail, Sheets, Drive, … together
- * by design. Status answers never carry key material — only whether
- * a credential exists and which stored row it is.
+ * One user's connection to a provider is one saved credential row scoped
+ * to that provider. Resolution rules (connections honesty):
+ * - the provider's own row (providerId === adapter.id), not detached;
+ * - else, for `googleOAuth2` only, the shared Google row (one Google
+ *   account authorises every Google app by design);
+ * - else, when the credential type belongs to exactly ONE provider, a
+ *   provider-less legacy row of that type (it can only be that app's).
+ * A provider-less row of a SHARED type (apiToken, oauth2AccessToken,
+ * apiKey, selfHostedToken) belongs to no app: it never marks any app
+ * connected until explicitly linked/adopted. Detached rows (after
+ * Disconnect) never count as connected.
  *
- * OAuth honesty: `oauthFlowAvailable` is true only when the platform
- * actually has an OAuth app configured (GOOGLE_CLIENT_ID set) for a
- * Google adapter. Otherwise users connect by saving their own token
- * (BYOK, same as stored provider keys) and the status says so — a
- * redirect-based OAuth flow is never faked.
+ * Status never carries key material. `tested` is true only when a real
+ * provider test passed for the stored fields (testedAt on the row);
+ * a merely saved key reports connected-but-untested, never "verified".
+ *
+ * OAuth honesty: there is no authorization-code flow in this build, so
+ * `oauthFlowAvailable` is always false and users connect by saving
+ * their own token (BYOK). A login OAuth client id is not an integration
+ * OAuth flow and must not claim one exists.
  */
 
-import { listCredentials } from '@/lib/credentials/store'
+import { listCredentials, type CredentialListEntry } from '@/lib/credentials/store'
+import { SHARED_GOOGLE_TYPE, uniqueProviderForType } from '@/lib/credentials/providerMap'
 import type { IntegrationAdapter, IntegrationConnectionStatus } from './types'
 
-/**
- * The user's credential row for one provider: its own row first, then
- * a provider-less (legacy) row, then — for googleOAuth2 only — any row
- * of the type (Google sharing is by design). Returns null when no row
- * can serve this provider.
- */
-export async function findProviderCredential(
-  userId: string,
+export type ProviderCredential = {
+  id: string
+  name: string
+  tested: boolean
+  testedAt: string | null
+}
+
+/** Resolve one provider's credential row from a preloaded list. */
+export function resolveProviderCredential(
+  rows: CredentialListEntry[],
   credentialType: string,
   providerId?: string,
-): Promise<{ id: string; name: string } | null> {
-  const rows = await listCredentials(userId)
-  const typed = rows.filter((entry) => entry.type === credentialType)
+): ProviderCredential | null {
+  const typed = rows.filter((entry) => entry.type === credentialType && !entry.detached)
+  const pick = (entry: CredentialListEntry | undefined): ProviderCredential | null =>
+    entry
+      ? {
+          id: entry.id,
+          name: entry.name,
+          tested: Boolean(entry.testedAt),
+          testedAt: entry.testedAt ?? null,
+        }
+      : null
   if (providerId) {
     const own = typed.find((entry) => entry.providerId === providerId)
-    if (own) return { id: own.id, name: own.name }
+    if (own) return pick(own)
   }
-  const legacy = typed.find((entry) => !entry.providerId)
-  if (legacy) return { id: legacy.id, name: legacy.name }
-  if (credentialType === 'googleOAuth2') {
-    const any = typed[0]
-    return any ? { id: any.id, name: any.name } : null
+  if (credentialType === SHARED_GOOGLE_TYPE) {
+    return pick(typed[0])
+  }
+  // Legacy fallback only when the type can belong to just one app.
+  if (providerId && uniqueProviderForType(credentialType) === providerId) {
+    return pick(typed.find((entry) => !entry.providerId))
   }
   return null
 }
 
-function oauthFlowAvailable(adapter: IntegrationAdapter): boolean {
-  if (adapter.auth.kind !== 'oauth2') return false
-  // Google OAuth app: only when the platform itself has a client id.
-  // No client id configured means no authorization-code flow exists.
-  return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_ID.trim())
+/** The user's credential row for one provider, or null. */
+export async function findProviderCredential(
+  userId: string,
+  credentialType: string,
+  providerId?: string,
+): Promise<ProviderCredential | null> {
+  const rows = await listCredentials(userId)
+  return resolveProviderCredential(rows, credentialType, providerId)
 }
 
 export async function buildConnectionStatus(
   adapter: IntegrationAdapter,
   userId: string | null,
+  preloadedRows?: CredentialListEntry[],
 ): Promise<IntegrationConnectionStatus> {
-  const credential = userId ? await findProviderCredential(userId, adapter.credentialType, adapter.id) : null
+  const credential = userId
+    ? preloadedRows
+      ? resolveProviderCredential(preloadedRows, adapter.credentialType, adapter.id)
+      : await findProviderCredential(userId, adapter.credentialType, adapter.id)
+    : null
   return {
     id: adapter.id,
     displayName: adapter.displayName,
@@ -70,7 +93,10 @@ export async function buildConnectionStatus(
     credentialId: credential?.id ?? null,
     credentialName: credential?.name ?? null,
     credentialType: adapter.credentialType,
-    oauthFlowAvailable: oauthFlowAvailable(adapter),
+    tested: credential?.tested ?? false,
+    testedAt: credential?.testedAt ?? null,
+    // No authorization-code flow exists in this build (BYOK only).
+    oauthFlowAvailable: false,
     operations: adapter.operations.map((op) => op.name),
     webhooks: adapter.webhooks,
   }

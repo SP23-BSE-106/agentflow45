@@ -20,7 +20,9 @@ import { generateEmbedding } from '@/lib/rag/embeddings'
 import {
   NO_DOCUMENTS_MESSAGE,
   NO_RELEVANT_DOCUMENTS_MESSAGE,
+  PARTIAL_EVIDENCE_RULE,
   SIMILARITY_THRESHOLD,
+  trimToContextBudget,
 } from '@/lib/rag/grounding'
 import { hybridSearch, type HybridHit } from './hybridSearch'
 import type { KbVersionSelector } from './types'
@@ -49,6 +51,8 @@ export type KbAnswer = {
   debugInfo: {
     chunksFound: number
     groundedFound: number
+    /** Grounded chunks actually put in the prompt after budget trim. */
+    contextUsed: number
     similarityThreshold: number
     engine: string
   }
@@ -62,7 +66,8 @@ function toCitation(hit: HybridHit): KbCitation {
     ...(hit.knowledgeBaseId ? { knowledgeBaseId: hit.knowledgeBaseId } : {}),
     ...(typeof hit.version === 'number' ? { version: hit.version } : {}),
     chunkIndex: hit.chunkIndex,
-    text: hit.text.slice(0, 300),
+    // Preview only, marked when cut — the prompt gets the whole chunk.
+    text: hit.text.length > 300 ? `${hit.text.slice(0, 300)}...` : hit.text,
     vectorScore: hit.vectorScore,
     keywordScore: hit.keywordScore,
     fusedScore: hit.fusedScore,
@@ -91,6 +96,7 @@ export async function answerKbQuestion(options: {
   const debugInfo = {
     chunksFound: outcome.hits.length,
     groundedFound: groundedHits.length,
+    contextUsed: 0,
     similarityThreshold: SIMILARITY_THRESHOLD,
     engine: `hybrid/${outcome.vectorEngine}`,
   }
@@ -118,8 +124,13 @@ export async function answerKbQuestion(options: {
     }
   }
 
-  const citations = groundedHits.map(toCitation)
-  const context = groundedHits
+  // Budget-trim whole lowest-ranked chunks; citations are built from
+  // the SAME trimmed list that goes into the prompt, so a citation can
+  // never name a chunk the model was not shown (or vice versa).
+  const usedHits = trimToContextBudget(groundedHits)
+  debugInfo.contextUsed = usedHits.length
+  const citations = usedHits.map(toCitation)
+  const context = usedHits
     .map(
       (hit, i) =>
         `[Passage ${i + 1} — ${hit.documentName ?? 'Untitled document'}${typeof hit.version === 'number' ? ` (version ${hit.version})` : ''}, chunk ${hit.chunkIndex + 1}]:\n${hit.text}`,
@@ -128,7 +139,8 @@ export async function answerKbQuestion(options: {
   const systemPrompt =
     'You are a helpful AI assistant. Answer the user\'s question using ONLY the passages below as context. ' +
     'Cite each fact as [document name, chunk N] using the passage labels given. ' +
-    'If the answer is not in the passages, say so clearly instead of guessing.\n\n' +
+    'If the answer is not in the passages, say so clearly instead of guessing. ' +
+    `${PARTIAL_EVIDENCE_RULE}\n\n` +
     `--- KNOWLEDGE BASE CONTEXT ---\n${context}\n--- END CONTEXT ---`
 
   const completion = await chatCompletion({ system: systemPrompt, prompt: question })

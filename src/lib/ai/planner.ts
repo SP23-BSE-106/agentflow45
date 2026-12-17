@@ -126,7 +126,7 @@ export function planWorkflow(prompt: string): WorkflowPlan {
     steps.push({
       type: 'rag',
       name: 'Check Knowledge Base',
-      config: { topK: 3 },
+      config: {},
       why: 'Finds the documents that answer this message.',
     })
   }

@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getDb } from '@/lib/mongo/mongo'
 import { getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
-import { errorResponse } from '@/lib/api/errors'
+import { errorResponse, logError } from '@/lib/api/errors'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { EMBEDDING_DIMENSION, EMBEDDING_MODEL, warmUpEmbeddingModel } from '@/lib/rag/embeddings'
 import { countStaleEmbeddings, getIndexStatus, VECTOR_INDEX_NAME } from '@/lib/rag/vectorStore'
+import { decryptChunkText } from '@/lib/rag/chunkCrypto'
 
 /**
  * GET /api/rag/status
@@ -22,6 +23,8 @@ export async function GET(req: NextRequest) {
   }
   try {
     const auth = await getOptionalAuth()
+    // Database/config fault during verification: plain 503, never 401/guest.
+    if (auth instanceof NextResponse) return auth
     if (auth === 'invalid') return loginRequiredResponse()
     // Guest mode: a guest has no knowledge base — empty counts, no DB read
     // at all, never another user's documents. (The dashboard and the
@@ -37,7 +40,8 @@ export async function GET(req: NextRequest) {
           sample_chunks: [],
           embedding_model: EMBEDDING_MODEL,
           embedding_dimension: EMBEDDING_DIMENSION,
-          vector_index: { name: VECTOR_INDEX_NAME, state: 'MISSING', queryable: false },
+          // Not checked for a guest — never claim a state we did not read.
+          vector_index: { name: VECTOR_INDEX_NAME, state: 'UNKNOWN', queryable: false },
           stale_embeddings: 0,
         },
       })
@@ -67,6 +71,7 @@ export async function GET(req: NextRequest) {
       .collection('rag_documents')
       .find({ userId })
       .sort({ createdAt: -1 })
+      .limit(500)
       .toArray()
 
     const { total, fresh } = await countStaleEmbeddings(userId)
@@ -83,12 +88,23 @@ export async function GET(req: NextRequest) {
           name: d.name,
           createdAt: d.createdAt
         })),
-        sample_chunks: sampleChunks.map(c => ({
-          id: c._id.toString(),
-          documentId: c.documentId,
-          text: c.text.slice(0, 100) + '...',
-          has_embedding: !!c.embedding && Array.isArray(c.embedding) && c.embedding.length > 0
-        })),
+        sample_chunks: sampleChunks.map(c => {
+          // Chunk text is encrypted at rest: decrypt before slicing, or
+          // the "sample" is a ciphertext prefix labelled as text. A
+          // corrupt row reports itself instead of crashing the endpoint.
+          let text = ''
+          try {
+            text = decryptChunkText(typeof c.text === 'string' ? c.text : '')
+          } catch {
+            text = '(chunk text unavailable)'
+          }
+          return {
+            id: c._id.toString(),
+            documentId: c.documentId,
+            text: text.slice(0, 100) + (text.length > 100 ? '...' : ''),
+            has_embedding: !!c.embedding && Array.isArray(c.embedding) && c.embedding.length > 0,
+          }
+        }),
         // Embedding / vector index health
         embedding_model: EMBEDDING_MODEL,
         embedding_dimension: EMBEDDING_DIMENSION,
@@ -101,7 +117,7 @@ export async function GET(req: NextRequest) {
       }
     })
   } catch (error) {
-    console.error('[RAG Status] Error:', error)
+    logError('[RAG Status] Error:', error)
     // Never echo the raw error: with the database down it used to answer
     // `MONGODB_URI is not set`, naming server config to the caller.
     return errorResponse(error)

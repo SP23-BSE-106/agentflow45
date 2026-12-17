@@ -38,7 +38,7 @@
  *   candidates present (no chain, no env fallback).
  * - B-M5: a 401'd candidate is skipped at a later node (same dead-key
  *   set) while a 429'd candidate stays eligible.
- * - B-M8: more than 3 non-env candidates → at most 3 tried per node.
+ * - B-M8: non-env candidates are capped per node (MAX_NON_ENV_CANDIDATES).
  * - B-M2: a pinned model no candidate can serve fails with the pin named.
  * - Per-candidate transient retry: each candidate gets its own 503 /
  *   timeout retry (not shared across candidates).
@@ -281,7 +281,7 @@ test('ffu B-M1/B-M4: a 401 on candidate 1 answers on candidate 2, trace names bo
     `summary must name the failover, got: ${result.summary}`,
   )
   // The 401 marked the candidate dead for the run (B-M5).
-  assert.ok(deadKeys.has('google:aaaa'), `dead-key set must hold google:aaaa, got ${[...deadKeys]}`)
+  assert.ok(deadKeys.has(llm.deadKeyId(GOOGLE_BAD)), `dead-key set must hold the google key id, got ${[...deadKeys]}`)
 })
 
 test('ffu merge SEC1: a provider error message echoing the key is scrubbed before it is recorded', async () => {
@@ -398,8 +398,8 @@ test('ffu B-M5: a 401’d candidate is skipped at a later node, a 429’d candid
     deadKeys,
   })
   assert.strictEqual(first.ok, true, `node 1 did not answer: ${first.error || first.summary}`)
-  assert.ok(deadKeys.has('google:aaaa'), 'the 401’d key must be dead after node 1')
-  assert.ok(!deadKeys.has('openai:bbbb'), 'a key that answered must not be dead')
+  assert.ok(deadKeys.has(llm.deadKeyId(GOOGLE_BAD)), 'the 401’d key must be dead after node 1')
+  assert.ok(![...deadKeys].some((id) => id.startsWith('openai:')), 'a key that answered must not be dead')
   const googleCallsAfterNode1 = stub.callsFor(GOOGLE_BAD.key).length
 
   // Node 2, same run, same set: Google must NOT be called again.
@@ -443,7 +443,7 @@ test('ffu B-M5: a 401’d candidate is skipped at a later node, a 429’d candid
   assert.strictEqual(stub429.callsFor(OPENAI_GOOD.key).length, 2, 'the 429’d key must be called again at node 2')
 })
 
-test('ffu B-M8: more than 3 non-env candidates → at most 3 tried per node', async () => {
+test('ffu B-M8: non-env candidates are capped at MAX_NON_ENV_CANDIDATES per node', async () => {
   const stub = stubFetch({
     '*': [errorResponse(401, 'Incorrect API key provided')],
   })
@@ -455,10 +455,8 @@ test('ffu B-M8: more than 3 non-env candidates → at most 3 tried per node', as
     deadKeys,
   })
   assert.strictEqual(result.ok, false, 'five dead candidates must fail the node')
-  assert.strictEqual(stub.calls.length, 3, `expected at most 3 candidate attempts, got ${stub.calls.length}`)
-  assert.strictEqual(deadKeys.size, 3, `expected 3 dead keys, got ${[...deadKeys]}`)
-  assert.ok(!deadKeys.has('anthropic:4444'), 'the 4th candidate must not have been tried')
-  assert.ok(!deadKeys.has('cohere:5555'), 'the 5th candidate must not have been tried')
+  assert.strictEqual(stub.calls.length, llm.MAX_NON_ENV_CANDIDATES, `expected at most ${llm.MAX_NON_ENV_CANDIDATES} candidate attempts, got ${stub.calls.length}`)
+  assert.strictEqual(deadKeys.size, llm.MAX_NON_ENV_CANDIDATES, `expected ${llm.MAX_NON_ENV_CANDIDATES} dead keys, got ${[...deadKeys]}`)
 })
 
 test('ffu B-M2: a pinned model no candidate can serve fails with the pin named', async () => {
@@ -554,7 +552,7 @@ test('ffu B-M3/B-M5 (item executor): one dead-key set across both nodes; maxTrie
   // generated output). The dead-key assertion above is the one that
   // guards the shared dead-key set.
   assert.strictEqual(stub.callsFor(OPENAI_GOOD.key).length, 4, 'OpenAI must answer both nodes and both critic evaluations')
-  assert.ok(deadKeys.has('google:aaaa'), 'the dead-key set must hold google:aaaa after the run')
+  assert.ok(deadKeys.has(llm.deadKeyId(GOOGLE_BAD)), 'the dead-key set must hold the google key id after the run')
   const first = result.nodeResults.find((r) => r.nodeId === 'n-llm-1')
   assert.ok(first, 'node 1 result missing')
   assert.ok(

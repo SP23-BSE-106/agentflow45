@@ -1,16 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { readJsonObject } from '@/lib/api/body'
 import crypto from 'crypto'
 import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { rateLimit } from '@/lib/rateLimit'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { errorResponse } from '@/lib/api/errors'
-import { GUEST_LOGIN_REQUIRED, getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED, getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
+import { errorResponse, logError } from '@/lib/api/errors'
 
 export async function GET() {
   try {
     const auth = await getOptionalAuth()
+    // Database/config fault during verification: plain 503, never 401/guest.
+    if (auth instanceof NextResponse) return auth
     if (auth === 'invalid') return loginRequiredResponse()
     // Guest mode: a guest has no API keys — empty list, never another
     // user's keys.
@@ -39,7 +42,7 @@ export async function GET() {
 
     return NextResponse.json({ keys: formattedKeys })
   } catch (e: unknown) {
-    console.error('[settings/api-keys] Error:', e)
+    logError('[settings/api-keys] Error:', e)
     return errorResponse(e)
   }
 }
@@ -52,8 +55,9 @@ export async function POST(request: NextRequest) {
     let payload
     try {
       payload = await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
     const userId = payload.sub
 
@@ -71,8 +75,13 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const body = await request.json().catch(() => ({}))
-    const name = body.name || 'Untitled Key'
+    const parsedBody = await readJsonObject(request, 16384)
+    if (!parsedBody.ok) return parsedBody.response
+    const body = parsedBody.body
+    if (body.name !== undefined && (typeof body.name !== 'string' || body.name.length > 120)) {
+      return NextResponse.json({ error: 'Name must be text of at most 120 characters.' }, { status: 400 })
+    }
+    const name = (typeof body.name === 'string' && body.name.trim().slice(0, 80)) || 'Untitled Key'
 
     const keysCollection = db.collection('personal_api_keys')
 
@@ -112,7 +121,7 @@ export async function POST(request: NextRequest) {
       }
     })
   } catch (e: unknown) {
-    console.error('[settings/api-keys] Error:', e)
+    logError('[settings/api-keys] Error:', e)
     return errorResponse(e)
   }
 }
@@ -125,16 +134,17 @@ export async function DELETE(request: NextRequest) {
     let payload
     try {
       payload = await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
     const userId = payload.sub
 
     const { searchParams } = new URL(request.url)
     const keyId = searchParams.get('id')
 
-    if (!keyId) {
-      return NextResponse.json({ error: 'Missing key ID' }, { status: 400 })
+    if (!keyId || !ObjectId.isValid(keyId)) {
+      return NextResponse.json({ error: 'Missing or invalid key ID' }, { status: 400 })
     }
 
     const db = await getDb()
@@ -156,7 +166,7 @@ export async function DELETE(request: NextRequest) {
 
     return NextResponse.json({ success: true })
   } catch (e: unknown) {
-    console.error('[settings/api-keys] Error:', e)
+    logError('[settings/api-keys] Error:', e)
     return errorResponse(e)
   }
 }

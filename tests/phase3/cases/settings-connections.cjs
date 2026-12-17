@@ -33,6 +33,7 @@ const connections = require('@/app/api/settings/connections/handler')
 const testKey = require('@/app/api/settings/test-key/handler')
 const keysRoute = require('@/app/api/keys/handler')
 const { encrypt } = require('@/lib/crypto')
+const { PRESET_ORDER } = require('@/lib/llmProviders')
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..')
 const NEXT_BIN = path.join(REPO_ROOT, 'node_modules', '.bin', 'next')
@@ -91,7 +92,7 @@ test('settings-connections: GET as a guest returns env-only rows, one per preset
     assert.strictEqual(res.status, 200, JSON.stringify(body))
     assert.strictEqual(body.guest, true, 'guest flag must be true for a signed-out caller')
     assert.ok(Array.isArray(body.connections), 'connections must be an array')
-    assert.strictEqual(body.connections.length, 10, `expected one row per preset (10), got ${body.connections.length}`)
+    assert.strictEqual(body.connections.length, PRESET_ORDER.length, `expected one row per preset (${PRESET_ORDER.length}), got ${body.connections.length}`)
     const google = body.connections.find((r) => r.provider === 'google')
     assert.ok(google, 'google row missing')
     assert.deepStrictEqual(google.sources, ['env'])
@@ -241,7 +242,7 @@ test('settings-connections: POST test-key stored fails and persists the failure'
 })
 
 test('settings-connections: POST test-key env returns the result but does not persist it', async () => {
-  const restore = setEnv({ GOOGLE_API_KEY: 'env-marker-1234' })
+  const restore = setEnv({ AGENTFLOW_ALLOW_ENV_KEY_TEST: '1', GOOGLE_API_KEY: 'env-marker-1234' })
   try {
     jwtFake.__setToken('tok-user-a')
     const testedAt = new Date('2026-11-23T09:00:00.000Z')
@@ -304,12 +305,20 @@ test('settings-connections: POST test-key rejects guests, unknown providers, bad
   )
   assert.strictEqual(noStored.status, 404, `stored test with no saved key must be 404, got ${noStored.status}`)
 
-  const noEnv = await testKey.POST(
-    req('http://localhost:3000/api/settings/test-key', {
-      body: { provider: 'openai', source: 'env' },
-    }),
-  )
-  assert.strictEqual(noEnv.status, 404, `env test with no server key must be 404, got ${noEnv.status}`)
+  // Merge round: env-source testing spends the server key and is
+  // gated behind the operator opt-in (gate pinned in merge-honesty);
+  // with it on, a missing server key is still a plain 404.
+  const restoreEnvGate = setEnv({ AGENTFLOW_ALLOW_ENV_KEY_TEST: '1' })
+  try {
+    const noEnv = await testKey.POST(
+      req('http://localhost:3000/api/settings/test-key', {
+        body: { provider: 'openai', source: 'env' },
+      }),
+    )
+    assert.strictEqual(noEnv.status, 404, `env test with no server key must be 404, got ${noEnv.status}`)
+  } finally {
+    restoreEnvGate()
+  }
 })
 
 // ── Real-server half: the Settings page ships the overview ─────────────

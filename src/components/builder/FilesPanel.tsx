@@ -33,11 +33,18 @@ const ACCEPT = ".txt,.md,.pdf,.json,.csv";
 export function FilesPanel({
   onClose,
   onDetachDocument,
+  selectedDocumentIds,
+  readsAllFiles,
 }: {
   onClose: () => void;
   /** Detach a file from this agent only (never deletes the file). */
   onDetachDocument?: (documentId: string) => void;
+  /** Files this agent actually reads (its rag steps' selection). */
+  selectedDocumentIds?: string[];
+  /** True when a rag step is explicitly set to All your files. */
+  readsAllFiles?: boolean;
 }) {
+  const selected = new Set(selectedDocumentIds ?? []);
   const [documents, setDocuments] = React.useState<FilesPanelDocument[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [needsLogin, setNeedsLogin] = React.useState(false);
@@ -101,7 +108,10 @@ export function FilesPanel({
   // this agent; the file stays in Your Files. Real deletion happens
   // only in the Files section (/dashboard/rag).
   const handleDelete = (doc: FilesPanelDocument) => {
-    if (!window.confirm(`Remove "${doc.name}" from this agent? The file stays in Your Files.`)) return;
+    const question = readsAllFiles
+      ? `This agent is set to All your files. Removing "${doc.name}" switches it to reading no files until you pick files in its Your-files step. The file stays in Your Files. Continue?`
+      : `Remove "${doc.name}" from this agent? The file stays in Your Files.`;
+    if (!window.confirm(question)) return;
     onDetachDocument?.(doc.id);
     setNotice({ kind: "info", text: `"${doc.name}" removed from this agent. It is still in Your Files.` });
   };
@@ -110,11 +120,51 @@ export function FilesPanel({
     setReindexing(true);
     setNotice(null);
     try {
+      // POST only STARTS the job (202 + jobId); it does not finish it.
+      // Reading data.reindexed off that response announced "Re-read 0
+      // of N" before any work had happened (merge round — same fix
+      // the RAG page already carries). Poll to a terminal state and
+      // show the real result or the real failure.
       const res = await fetch("/api/rag/reindex", { method: "POST", credentials: "include" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(typeof data?.error === "string" ? data.error : "Re-reading the files failed.");
-      setNotice({ kind: "info", text: `Re-read ${data.reindexed ?? 0} of ${data.total ?? 0} files.` });
-      void fetchDocuments();
+      if (!data.total) {
+        setNotice({ kind: "info", text: "Nothing to re-read yet — add a file first." });
+        return;
+      }
+      setNotice({ kind: "info", text: `Re-reading your files… 0 of ${data.total} pieces done.` });
+      // Poll until the job reaches a terminal state (bounded: ~4 minutes).
+      for (let attempt = 0; attempt < 120; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const poll = await fetch(`/api/rag/reindex?jobId=${encodeURIComponent(String(data.jobId))}`, {
+          credentials: "include",
+        });
+        const job = await poll.json().catch(() => ({}));
+        if (!poll.ok) throw new Error(typeof job?.error === "string" ? job.error : "Could not check re-reading progress.");
+        if (job.status === "running") {
+          setNotice({
+            kind: "info",
+            text: `Re-reading your files… ${job.reindexed ?? 0} of ${job.total ?? data.total} pieces done.`,
+          });
+          continue;
+        }
+        if (job.status === "failed") {
+          throw new Error(typeof job?.error === "string" && job.error ? job.error : "Re-reading failed. Try again.");
+        }
+        setNotice({
+          kind: job.failed > 0 ? "error" : "info",
+          text:
+            job.failed > 0
+              ? `Re-read ${job.reindexed} of ${job.total} pieces. ${job.failed} piece(s) could not be re-read.`
+              : `Re-read ${job.reindexed} of ${job.total} pieces.`,
+        });
+        void fetchDocuments();
+        return;
+      }
+      setNotice({
+        kind: "info",
+        text: "Re-reading is taking longer than expected — it is still running in the background. Refresh in a minute to see the result.",
+      });
     } catch (err) {
       setNotice({ kind: "error", text: err instanceof Error ? err.message : "Re-reading the files failed." });
     } finally {
@@ -126,7 +176,7 @@ export function FilesPanel({
     <div className="flex min-h-0 flex-1 flex-col border-b border-[var(--border)]" data-testid="files-panel">
       <div className="flex items-center justify-between px-4 py-3">
         <span className="text-xs font-bold uppercase tracking-wide text-[var(--text)]">
-          Files {documents.length > 0 && <span className="text-muted normal-case">· {documents.length}</span>}
+          Your Files library {documents.length > 0 && <span className="text-muted normal-case">· {documents.length}</span>}
         </span>
         <Button
           type="button"
@@ -168,7 +218,9 @@ export function FilesPanel({
               <p className="mt-3 text-xs text-muted">Loading your files…</p>
             ) : documents.length === 0 ? (
               <p className="mt-3 text-xs leading-relaxed text-muted">
-                No files yet. Add one above, then select it in a Your-files step.
+                {notice?.kind === "error"
+                  ? "Your files could not be loaded — close and reopen this panel to try again."
+                  : "No files yet. Add one above, then select it in a Your-files step."}
               </p>
             ) : (
               <ul className="mt-3 space-y-2">
@@ -183,19 +235,27 @@ export function FilesPanel({
                       <span className="block text-[10px] text-muted">
                         {doc.chunks} part{doc.chunks === 1 ? "" : "s"}
                         {doc.embedded > 0 && ` · ${doc.embedded} searchable`}
+                        {" · "}
+                        {readsAllFiles
+                          ? "this agent reads it (All your files)"
+                          : selected.has(doc.id)
+                            ? "this agent reads this file"
+                            : "not selected for this agent"}
                       </span>
                     </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      onClick={() => handleDelete(doc)}
-                      aria-label={`Remove ${doc.name} from this agent`}
-                      title={`Remove ${doc.name} from this agent (file stays in Your Files)`}
-                      className="shrink-0 hover:text-[var(--danger)]"
-                    >
-                      <Trash2 className="icon-xs" />
-                    </Button>
+                    {(readsAllFiles || selected.has(doc.id)) && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => handleDelete(doc)}
+                        aria-label={`Remove ${doc.name} from this agent`}
+                        title={`Remove ${doc.name} from this agent (file stays in Your Files)`}
+                        className="shrink-0 hover:text-[var(--danger)]"
+                      >
+                        <Trash2 className="icon-xs" />
+                      </Button>
+                    )}
                   </li>
                 ))}
               </ul>

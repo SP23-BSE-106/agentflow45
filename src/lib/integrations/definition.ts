@@ -22,8 +22,8 @@
 
 import { z } from 'zod'
 
-import { IntegrationError } from './errors'
-import { callJson, getDefaultTransport, withRetry } from './transport'
+import { IntegrationError, scrubIntegrationError, scrubSecrets } from './errors'
+import { callJson, errorPayloadMessage, getDefaultTransport, isIdempotentMethod, withRetry } from './transport'
 import { validateIntegrationCredentialFields } from './credentials'
 import { validateOperationInput } from './validate'
 import type {
@@ -56,6 +56,13 @@ export type DefinitionAuth = {
   extraQuery?: Record<string, string>
   /** OAuth2 scopes the provider needs (kind 'oauth2' only). */
   scopes?: string[]
+  /** Credential field holding the account email for HTTP Basic auth
+   *  (Jira/Zendesk API tokens). When the credential carries that field,
+   *  auth is `Basic base64(email<basicEmailSuffix>:token)`; without it
+   *  the token is sent with the normal header/prefix (OAuth bearer). */
+  basicEmailField?: string
+  /** Appended to the email in the Basic username (Zendesk: '/token'). */
+  basicEmailSuffix?: string
 }
 
 export type DefinitionOperation = {
@@ -109,6 +116,10 @@ export type DefinitionOperation = {
    *  placeholder not listed here is encoded whole, as before. */
   rawPathParams?: string[]
   outputSchema?: z.ZodTypeAny
+  /** Safe to retry (default: GET/PUT/DELETE yes, POST/PATCH no). */
+  idempotent?: boolean
+  /** HTTP-200 error payload shape to check before reporting success. */
+  errorPayload?: 'graphql' | 'vonageMessages'
 }
 
 export type ConnectorDefinition = {
@@ -320,6 +331,7 @@ export function adapterFromDefinition(def: ConnectorDefinition): IntegrationAdap
     outputSchema: op.outputSchema,
     paginated: op.paginated,
     webhook: op.webhook,
+    idempotent: op.idempotent,
   }))
   return {
     id: def.id,
@@ -330,7 +342,10 @@ export function adapterFromDefinition(def: ConnectorDefinition): IntegrationAdap
     auth: {
       kind: def.auth.kind,
       header: def.auth.placement === 'header' ? (def.auth.header ?? 'Authorization') : undefined,
-      prefix: def.auth.placement === 'header' ? (def.auth.prefix ?? 'Bearer') : undefined,
+      prefix:
+        def.auth.placement === 'header'
+          ? (def.auth.prefix ?? ((def.auth.header ?? 'Authorization') === 'Authorization' ? 'Bearer' : ''))
+          : undefined,
       scopes: def.auth.scopes,
     },
     baseUrl: def.baseUrl,
@@ -357,6 +372,21 @@ export function adapterFromDefinition(def: ConnectorDefinition): IntegrationAdap
       const baseUrl = def.baseUrlField
         ? requireCredentialField(provider, credentials, def.baseUrlField, 'base URL')
         : def.baseUrl
+      if (def.baseUrlField) {
+        let parsedBase: URL | null = null
+        try {
+          parsedBase = new URL(baseUrl)
+        } catch {
+          parsedBase = null
+        }
+        if (!parsedBase || parsedBase.protocol !== 'https:') {
+          throw new IntegrationError(
+            provider,
+            'validation',
+            `${def.displayName} base URL must be a public https address — plain http would send the key in clear text, and private or local-network hosts are blocked.`,
+          )
+        }
+      }
       const path = resolvePath(provider, op.path, data, credentials, new Set(op.rawPathParams ?? []))
       const query: Record<string, string | number | undefined> = { ...(op.fixedQuery ?? {}) }
       if (op.method === 'GET') {
@@ -372,8 +402,17 @@ export function adapterFromDefinition(def: ConnectorDefinition): IntegrationAdap
         const token = requireCredentialField(provider, credentials, def.auth.field, 'credential')
         if (def.auth.placement === 'header') {
           const header = def.auth.header ?? 'Authorization'
-          const prefix = def.auth.prefix ?? 'Bearer'
-          headers[header] = prefix ? `${prefix} ${token}` : token
+          const email =
+            def.auth.basicEmailField && typeof credentials[def.auth.basicEmailField] === 'string'
+              ? (credentials[def.auth.basicEmailField] as string).trim()
+              : ''
+          if (email) {
+            const username = `${email}${def.auth.basicEmailSuffix ?? ''}`
+            headers[header] = `Basic ${Buffer.from(`${username}:${token}`).toString('base64')}`
+          } else {
+            const prefix = def.auth.prefix ?? (header === 'Authorization' ? 'Bearer' : '')
+            headers[header] = prefix ? `${prefix} ${token}` : token
+          }
         } else {
           query[def.auth.param ?? 'api_key'] = token
         }
@@ -466,10 +505,38 @@ export function adapterFromDefinition(def: ConnectorDefinition): IntegrationAdap
         if (value !== undefined && value !== '') url.searchParams.set(key, String(value))
       }
       const transport = ctx.transport ?? getDefaultTransport()
-      const result = await withRetry(
-        () => callJson(provider, transport, { method: op.method, url: url.toString(), headers, body }),
-        { maxRetries: ctx.maxRetries ?? def.maxRetries ?? 3, baseMs: ctx.retryBaseMs ?? 200 },
-      )
+      let result: Awaited<ReturnType<typeof callJson>>
+      try {
+        result = await withRetry(
+          () => callJson(provider, transport, { method: op.method, url: url.toString(), headers, body }),
+          {
+            maxRetries: ctx.maxRetries ?? def.maxRetries ?? 3,
+            baseMs: ctx.retryBaseMs ?? 200,
+            idempotent: op.idempotent ?? isIdempotentMethod(op.method),
+          },
+        )
+      } catch (error) {
+        if (error instanceof IntegrationError) {
+          throw scrubIntegrationError(error, Object.values(credentials))
+        }
+        throw error
+      }
+      const payloadKind =
+        op.errorPayload ?? (op.bodyTemplate || op.path.includes('graphql') ? 'graphql' : null)
+      if (payloadKind) {
+        const payloadError = errorPayloadMessage(payloadKind, result.json)
+        if (payloadError) {
+          throw new IntegrationError(
+            provider,
+            'provider',
+            scrubSecrets(
+              `${def.displayName} ${operation} failed: ${payloadError}`,
+              Object.values(credentials),
+            ),
+            { status: result.status },
+          )
+        }
+      }
       if (op.outputSchema) {
         const parsed = op.outputSchema.safeParse(result.json)
         if (!parsed.success) {

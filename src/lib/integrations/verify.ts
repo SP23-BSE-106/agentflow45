@@ -36,6 +36,8 @@ export function verifyOperationFor(provider: string): { operation: string; input
 
 export type IntegrationTestResult = {
   ok: boolean
+  /** IntegrationError code when a real test ran and failed. */
+  code?: string
   /** Plain-words reason, safe to show in the form. Never carries key material. */
   message: string
   /** The operation that was run as the test (null when no test exists). */
@@ -114,7 +116,7 @@ export async function testIntegrationCredentials(
     }
   } catch (error) {
     if (error instanceof IntegrationError) {
-      return { ok: false, message: plainReason(adapter, error), operation: verify.operation }
+      return { ok: false, code: error.code, message: plainReason(adapter, error), operation: verify.operation }
     }
     return {
       ok: false,

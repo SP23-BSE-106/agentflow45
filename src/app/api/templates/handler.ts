@@ -18,10 +18,11 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
+import { readJsonObject } from '@/lib/api/body'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { errorResponse } from '@/lib/api/errors'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import {
   deleteTemplate,
   getTemplate,
@@ -38,8 +39,9 @@ async function requireUser(): Promise<{ userId: string } | Response> {
   try {
     const payload = await verifyJwtSession(token)
     return { userId: String(payload.sub) }
-  } catch {
-    return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+  } catch (error) {
+    // DB/config fault is a plain 503, not \"log in again\" (merge round).
+    return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
   }
 }
 
@@ -72,6 +74,12 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url)
 
     if (parts.length === 0) {
+      if (
+        (searchParams.get('category')?.length ?? 0) > 200 ||
+        (searchParams.get('search')?.length ?? 0) > 200
+      ) {
+        return NextResponse.json({ error: 'Search text is too long.' }, { status: 400 })
+      }
       const templates = await listTemplates({
         ...(searchParams.get('category') ? { category: searchParams.get('category')! } : {}),
         ...(searchParams.get('search') ? { search: searchParams.get('search')! } : {}),
@@ -106,7 +114,9 @@ export async function POST(req: NextRequest) {
     if (auth instanceof Response) return auth
     const { userId } = auth
     const parts = segments(req)
-    const body = await req.json().catch(() => ({} as Record<string, unknown>))
+    const parsedBody = await readJsonObject(req, 65536)
+    if (!parsedBody.ok) return parsedBody.response
+    const body = parsedBody.body
 
     if (parts.length === 1 && parts[0] === 'publish') {
       const template = await publishTemplate(userId, {

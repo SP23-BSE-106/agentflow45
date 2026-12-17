@@ -127,6 +127,67 @@ export function getFormDefinition(agent: Agent): FormDefinition | null {
 }
 
 /**
+ * Validate a submission against the form definition. Required fields
+ * must be present and non-empty, emails must look like emails,
+ * numbers/booleans are coerced from form-post strings, select values
+ * must be one of the options, and unknown fields are dropped rather
+ * than passed into the workflow. Before this, a submission missing
+ * every required field ran the workflow anyway.
+ */
+export function validateFormValues(
+  definition: FormDefinition,
+  values: Record<string, unknown>,
+): { ok: true; values: Record<string, unknown> } | { ok: false; error: string } {
+  const out: Record<string, unknown> = {}
+  for (const field of definition.fields) {
+    const raw = values[field.name]
+    const missing = raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')
+    if (missing) {
+      if (field.required) return { ok: false, error: `Please fill in "${field.label}".` }
+      continue
+    }
+    switch (field.type) {
+      case 'number': {
+        const n = typeof raw === 'number' ? raw : Number(raw)
+        if (!Number.isFinite(n)) return { ok: false, error: `"${field.label}" must be a number.` }
+        out[field.name] = n
+        break
+      }
+      case 'boolean': {
+        if (typeof raw === 'boolean') out[field.name] = raw
+        else if (raw === 'true' || raw === 'on' || raw === '1') out[field.name] = true
+        else if (raw === 'false' || raw === 'off' || raw === '0') out[field.name] = false
+        else return { ok: false, error: `"${field.label}" must be yes or no.` }
+        break
+      }
+      case 'email': {
+        const text = typeof raw === 'string' ? raw.trim() : ''
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(text)) {
+          return { ok: false, error: `"${field.label}" must be a valid email address.` }
+        }
+        out[field.name] = text
+        break
+      }
+      case 'select': {
+        const text = typeof raw === 'string' ? raw : String(raw)
+        if (field.options && field.options.length > 0 && !field.options.includes(text)) {
+          return { ok: false, error: `"${field.label}" must be one of: ${field.options.join(', ')}.` }
+        }
+        out[field.name] = text
+        break
+      }
+      default: {
+        if (typeof raw === 'object') {
+          return { ok: false, error: `"${field.label}" must be text.` }
+        }
+        out[field.name] = typeof raw === 'string' ? raw : String(raw)
+      }
+    }
+  }
+  return { ok: true, values: out }
+}
+
+/**
  * Run a form submission for real. `values` are the submitted field values;
  * they become the workflow input as a JSON object, so downstream nodes see
  * every field. Throws with a `status` property (400/404) on bad input or a
@@ -156,7 +217,11 @@ export async function runFormSubmission(
   if (!definition) {
     throw Object.assign(new Error('This workflow has no Form Trigger, so it cannot accept form submissions'), { status: 404 })
   }
-  const input = JSON.stringify(values)
+  const checked = validateFormValues(definition, values)
+  if (!checked.ok) {
+    throw Object.assign(new Error(checked.error), { status: 400 })
+  }
+  const input = JSON.stringify(checked.values)
   return runWorkflow({
     db,
     userId: String(agent.userId),

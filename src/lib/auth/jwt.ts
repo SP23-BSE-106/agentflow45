@@ -11,6 +11,7 @@ import {
   type JwtClaims,
 } from '@/lib/auth/jwtCore'
 import { getDb } from '@/lib/mongo/mongo'
+import { devFlagEnabled } from '@/lib/env'
 
 const JWT_SECRET = process.env.JWT_SECRET
 
@@ -29,7 +30,11 @@ export const NO_AUTH_TEST_USER_ID = '000000000000000000000001'
 export const NO_AUTH_TEST_USER_EMAIL = 'test@example.com'
 const NO_AUTH_SENTINEL = '__no_auth_test__'
 export function isNoAuthMode(): boolean {
-  return process.env.AGENTFLOW_NO_AUTH === '1'
+  // Production guard (merge round): the bypass NEVER activates in a
+  // production build, even if the flag is set — a copied dev .env on a
+  // real deployment (or a local `next start`) must not unwire auth.
+  // Dev/test (`next dev`, NODE_ENV unset/test) keep the test mode.
+  return devFlagEnabled('AGENTFLOW_NO_AUTH')
 }
 function noAuthTestPayload(): JwtPayload {
   const now = Math.floor(Date.now() / 1000)
@@ -160,5 +165,13 @@ export async function setSessionToken(token: string) {
 
 export async function clearSessionToken() {
   const cookieStore = await cookies()
-  cookieStore.delete(SESSION_COOKIE)
+  // Expire with the SAME attributes setSessionToken used, so the browser
+  // reliably drops the cookie instead of keeping a same-name variant.
+  cookieStore.set(SESSION_COOKIE, '', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 0,
+  })
 }

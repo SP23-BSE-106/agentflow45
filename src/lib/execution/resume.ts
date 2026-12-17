@@ -90,7 +90,15 @@ export async function resumeWaitingExecution(
       agentKey = agentKeys[0]
     }
   }
-  await deleteWaitingExecution(waiting.executionId)
+  // Atomic claim: the delete is the lock. A concurrent resume (sweep +
+  // manual) that loses it must not execute the continuation twice.
+  const claimed = await deleteWaitingExecution(waiting.executionId)
+  if (!claimed) {
+    throw Object.assign(
+      new Error('That waiting run was already resumed.'),
+      { status: 409 },
+    )
+  }
   return executeWorkflowItems(waiting.state.graph, waiting.state.items, {
     userId: waiting.userId,
     workflowId: waiting.workflowId || undefined,

@@ -299,7 +299,9 @@ for (const id of A1) {
       assert.strictEqual(delBody.disconnected, true)
       const status = await getProvider(id)
       assert.strictEqual(status.body.connected, false)
-      assert.strictEqual((await credentialRows()).length, 0, 'disconnect must delete the row')
+      const rowsAfter = await credentialRows()
+      assert.strictEqual(rowsAfter.length, 1, 'disconnect detaches, never deletes')
+      assert.strictEqual(rowsAfter[0].detached, true, 'the row is marked detached')
     } finally {
       __setDefaultTransportForTests(null)
     }
@@ -448,14 +450,18 @@ function dummyFields(id, fields) {
   const out = {}
   for (const field of fields) {
     out[field.name] =
-      field.name === 'baseUrl' ? `https://example.test/${id}` : `test-${id}-${field.name}`
+      field.name === 'baseUrl'
+        ? `https://example.test/${id}`
+        : field.name === 'tokenUrl'
+          ? 'https://example.test/token'
+          : `test-${id}-${field.name}`
   }
   return out
 }
 
-async function deleteProvider(provider) {
+async function deleteProvider(provider, body = { confirmShared: true }) {
   const res = await providerRoute.DELETE(
-    req(`http://localhost:3000/api/integrations/${provider}`, { method: 'DELETE' }),
+    req(`http://localhost:3000/api/integrations/${provider}`, { method: 'DELETE', body }),
     params(provider),
   )
   return { res, body: await readJson(res) }
@@ -510,7 +516,7 @@ test('connections sweep: every provider GET returns fields, canTest, and no key 
 })
 
 for (const adapter of ALL_PROVIDERS) {
-  test(`connections sweep ${adapter.id}: connect saves v2-encrypted, shows connected, disconnect deletes the row`, async () => {
+  test(`connections sweep ${adapter.id}: connect saves v2-encrypted, shows connected, disconnect detaches the row`, async () => {
     authA()
     const stub = sweepStub()
     __setDefaultTransportForTests(stub)
@@ -547,7 +553,7 @@ for (const adapter of ALL_PROVIDERS) {
       assert.ok(loaded, `${adapter.id}: the saved credential must load back`)
       assert.deepStrictEqual(loaded.fields, fields)
       assert.strictEqual(loaded.type, adapter.credentialType)
-      // Connected state shows, then disconnect removes the row.
+      // Connected state shows, then disconnect detaches the row.
       const status = await getProvider(adapter.id)
       assert.strictEqual(status.body.connected, true)
       assert.strictEqual(status.body.credentialId, body.credentialId)
@@ -558,7 +564,9 @@ for (const adapter of ALL_PROVIDERS) {
       const after = await getProvider(adapter.id)
       assert.strictEqual(after.body.connected, false)
       assert.strictEqual(after.body.credentialId, null)
-      assert.strictEqual((await credentialRows()).length, 0, `${adapter.id}: disconnect must delete the row`)
+      const rowsAfter = await credentialRows()
+      assert.strictEqual(rowsAfter.length, 1, `${adapter.id}: disconnect detaches, never deletes`)
+      assert.strictEqual(rowsAfter[0].detached, true, `${adapter.id}: row marked detached`)
     } finally {
       __setDefaultTransportForTests(null)
     }
@@ -797,10 +805,15 @@ test('connections: two providers sharing a credential type keep separate rows (L
     const boxRow = rows.find((row) => String(row._id) === box.body.credentialId)
     assert.strictEqual(dropboxRow.providerId, 'dropbox')
     assert.strictEqual(boxRow.providerId, 'box')
-    // Disconnecting dropbox deletes ONLY the dropbox row.
+    // Disconnecting dropbox detaches ONLY the dropbox row.
     const del = await deleteProvider('dropbox')
     assert.strictEqual(del.res.status, 200, JSON.stringify(del.body))
-    assert.strictEqual((await credentialRows()).length, 1, 'only the dropbox row is deleted')
+    assert.strictEqual((await credentialRows()).length, 2, 'disconnect detaches, never deletes')
+    assert.strictEqual(
+      (await credentialRows()).find((row) => String(row._id) === dropbox.body.credentialId).detached,
+      true,
+      'the dropbox row is detached',
+    )
     const boxAfter = await getProvider('box')
     assert.strictEqual(boxAfter.body.connected, true, 'box stays connected on its own row')
     assert.strictEqual(boxAfter.body.credentialName, 'box-conn')
@@ -815,9 +828,10 @@ test('connections: two providers sharing a credential type keep separate rows (L
       fields: { token: 'test-dropbox-token' },
     })
     assert.strictEqual(dropbox2.res.status, 201, JSON.stringify(dropbox2.body))
+    assert.strictEqual(dropbox2.body.credentialId, dropbox.body.credentialId, 'reconnect reuses the detached row')
     const delBox = await deleteProvider('box')
     assert.strictEqual(delBox.res.status, 200, JSON.stringify(delBox.body))
-    assert.strictEqual((await credentialRows()).length, 1, 'only the box row is deleted')
+    assert.strictEqual((await credentialRows()).length, 2, 'disconnect detaches, never deletes')
     const dropboxKept = await getProvider('dropbox')
     assert.strictEqual(dropboxKept.body.connected, true, 'dropbox stays connected on its own row')
     assert.strictEqual(dropboxKept.body.credentialId, dropbox2.body.credentialId)
@@ -871,12 +885,20 @@ test('connections: two Google adapters still share the one googleOAuth2 row (by 
     for (const row of await credentialRows()) {
       assert.strictEqual(row.providerId, undefined, 'a googleOAuth2 row must stay owner-less')
     }
-    // Disconnecting one Google adapter leaves the other connected:
-    // the surviving row still serves every Google adapter.
+    // Exactly one shared row exists even after two connects (bug 9).
+    assert.strictEqual((await credentialRows()).length, 1, 'one shared Google row')
+    // Disconnecting without explicit confirmation is refused (409)
+    // naming the affected Google apps.
+    const refused = await deleteProvider('gmail', {})
+    assert.strictEqual(refused.res.status, 409, JSON.stringify(refused.body))
+    assert.ok(Array.isArray(refused.body.affected) && refused.body.affected.includes('Gmail'))
+    assert.strictEqual((await getProvider('gmail')).body.connected, true, 'still connected after refused disconnect')
+    // With confirmation, every Google app disconnects; the row stays.
     const del = await deleteProvider('gmail')
     assert.strictEqual(del.res.status, 200, JSON.stringify(del.body))
     const driveAfter = await getProvider('googleDrive')
-    assert.strictEqual(driveAfter.body.connected, true, 'googleDrive stays connected via the surviving Google row')
+    assert.strictEqual(driveAfter.body.connected, false, 'shared disconnect disconnects every Google app')
+    assert.strictEqual((await credentialRows()).length, 1, 'the shared row is detached, not deleted')
   } finally {
     __setDefaultTransportForTests(null)
   }
@@ -908,14 +930,14 @@ test('connections: a provider-less legacy row is adopted by a connect and still 
     // The adopted row now belongs to dropbox alone: box sees nothing.
     const boxStatus = await getProvider('box')
     assert.strictEqual(boxStatus.body.connected, false, 'box must not see dropbox’s adopted row')
-    // A provider-less row under a DIFFERENT name is not adopted by
-    // the connect, but still serves a provider of the type that has
-    // no row of its own (the legacy fallback).
+    // A provider-less row of a SHARED type belongs to no app: it does
+    // not mark box (or any apiToken app) connected until linked.
     const otherId = await saveCredential(USER_A, 'apiToken', 'other-legacy-key', { token: 'test-other-token' })
     assert.strictEqual((await credentialRows()).length, 2)
     const boxFallback = await getProvider('box')
-    assert.strictEqual(boxFallback.body.connected, true, 'a legacy row still serves box via the fallback')
-    assert.strictEqual(boxFallback.body.credentialId, otherId)
+    assert.strictEqual(boxFallback.body.connected, false, 'a legacy shared-type row connects nothing')
+    assert.strictEqual(boxFallback.body.credentialId, null)
+    assert.ok(otherId)
     // Once box connects its own key, the fallback row stops serving it.
     const boxOwn = await postProvider('box', {
       action: 'connect',
@@ -923,7 +945,7 @@ test('connections: a provider-less legacy row is adopted by a connect and still 
       fields: { token: 'test-box-token' },
     })
     assert.strictEqual(boxOwn.res.status, 201, JSON.stringify(boxOwn.body))
-    assert.strictEqual((await credentialRows()).length, 3)
+    assert.strictEqual((await credentialRows()).length, 3, 'box connect adds its own row')
     const boxNow = await getProvider('box')
     assert.strictEqual(boxNow.body.credentialId, boxOwn.body.credentialId)
   } finally {

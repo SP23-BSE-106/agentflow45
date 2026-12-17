@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 import { ObjectId, type Db } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
@@ -50,7 +51,7 @@ export type RunStep = {
    * "Asked <agentName>" with a link to the child run. Absent on older
    * rows and on steps that asked nobody.
    */
-  askedAgent?: { agentId: string; agentName: string; runId: string }
+  askedAgent?: { agentId: string; agentName: string; runId: string; question?: string }
 }
 
 /**
@@ -65,7 +66,8 @@ function normalizeAskedAgent(value: unknown): RunStep['askedAgent'] {
   const agentName = typeof a.agentName === 'string' ? scrubStepText(a.agentName).slice(0, 120).trim() : ''
   const runId = typeof a.runId === 'string' ? scrubStepText(a.runId).trim() : ''
   if (!agentId || !agentName || !runId) return undefined
-  return { agentId, agentName, runId }
+  const question = typeof a.question === 'string' ? scrubStepText(a.question).slice(0, 500).trim() : ''
+  return { agentId, agentName, runId, ...(question ? { question } : {}) }
 }
 
 export function normalizeRunSteps(value: unknown): RunStep[] {
@@ -190,6 +192,8 @@ export async function GET(
   // summary, never another user's runs. (POST below stays login-only via
   // requireAuth, which answers 401 with the guest login line.)
   const optional = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (optional instanceof NextResponse) return optional
   if (optional === 'invalid') return loginRequiredResponse()
   if (optional === 'guest') return NextResponse.json({ runs: [], summary: emptySummary() })
 
@@ -224,6 +228,7 @@ export async function GET(
   // This also keeps the read working against stores whose aggregate is
   // unavailable — the rows below are the part that must never be lost.
   let summaryRows: Array<Record<string, unknown>> = []
+  let summaryFailed = false
   try {
     const grouped = await db
       .collection('workflow_runs')
@@ -290,8 +295,28 @@ export async function GET(
       ])
       .toArray()
     summaryRows = grouped as Array<Record<string, unknown>>
-  } catch {
-    summaryRows = []
+  } catch (error) {
+    // Lane D: a failed aggregation must not present fake zero totals.
+    // Fall back to real countDocuments totals (avgDurationMs stays
+    // null = not measured); only if that also fails is the summary
+    // null + summaryUnavailable.
+    logError('[agents/runs] summary aggregation failed, counting instead:', error)
+    try {
+      const coll = db.collection('workflow_runs')
+      const [total, sessions, succeeded, failed, inProgress, cancelled] = await Promise.all([
+        coll.countDocuments(match),
+        coll.countDocuments({ ...match, kind: 'session' }),
+        coll.countDocuments({ ...match, kind: 'exec', status: { $in: ['success', 'completed'] } }),
+        coll.countDocuments({ ...match, kind: 'exec', status: 'failed' }),
+        coll.countDocuments({ ...match, kind: 'exec', status: { $in: ['running', 'paused', 'queued'] } }),
+        coll.countDocuments({ ...match, kind: 'exec', status: 'cancelled' }),
+      ])
+      summaryRows = [{ total, sessions, succeeded, failed, inProgress, cancelled, avgDurationMs: null, lastRunAt: null }]
+    } catch (countError) {
+      logError('[agents/runs] summary counting failed:', countError)
+      summaryRows = []
+      summaryFailed = true
+    }
   }
 
   const rows = await db
@@ -302,7 +327,9 @@ export async function GET(
     .toArray()
 
   const grouped = summaryRows[0]
-  const summary: RunSummary & { inProgress: number; cancelled: number } = grouped
+  const summary: (RunSummary & { inProgress: number; cancelled: number }) | null = summaryFailed
+    ? null
+    : grouped
     ? {
         total: Number(grouped.total) || 0,
         sessions: Number(grouped.sessions) || 0,
@@ -313,10 +340,11 @@ export async function GET(
         avgDurationMs:
           typeof grouped.avgDurationMs === 'number' ? Math.round(grouped.avgDurationMs) : null,
         lastRunAt: grouped.lastRunAt ? new Date(String(grouped.lastRunAt)).toISOString() : null,
-      }
-    : emptySummary()
+        }
+      : emptySummary()
 
   return NextResponse.json({
+    ...(summaryFailed ? { summaryUnavailable: true } : {}),
     runs: rows.map((row) => ({
       id: String(row._id),
       kind: row.kind === 'session' ? 'session' : 'exec',
@@ -351,9 +379,10 @@ export async function GET(
 /**
  * POST /api/agents/runs — record one execution.
  *
- * The response is deliberately 201 with a small acknowledgement: a failed
- * record must never surface to the user as a failed test run, because the run
- * itself already happened. Recording problems are logged, not thrown.
+ * A failed record answers 500 { ok: false } (Lane D): the run itself
+ * already happened, but claiming 201 for a row that was never written
+ * is a fake success. Callers that treat recording as best-effort can
+ * ignore the status; the ok flag stays truthful either way.
  */
 export async function POST(request: NextRequest) {
   // Rate limit (Lane A3, D1 remainder): writes 30/min per client IP.
@@ -365,19 +394,24 @@ export async function POST(request: NextRequest) {
   if (auth instanceof NextResponse) return auth
 
   const body = await request.json().catch(() => null)
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
 
+  // Lane D: kind/status are recorded facts — an unknown value must not
+  // silently become 'exec'/'success' (a fabricated successful run).
+  if (body.kind !== undefined && body.kind !== 'session' && body.kind !== 'exec') {
+    return NextResponse.json({ error: 'kind must be "session" or "exec".' }, { status: 400 })
+  }
   const kind = body.kind === 'session' ? 'session' : 'exec'
-  const status =
-    body.status === 'failed' || body.status === 'success' || body.status === 'completed'
-      ? body.status
-      : body.status === 'cancelled'
-        ? 'cancelled'
-        : body.status === 'running' || body.status === 'paused' || body.status === 'queued'
-          ? body.status
-          : 'success'
+  const RUN_STATUSES = ['failed', 'success', 'completed', 'cancelled', 'running', 'paused', 'queued']
+  if (typeof body.status !== 'string' || !RUN_STATUSES.includes(body.status)) {
+    return NextResponse.json(
+      { error: `status is required and must be one of: ${RUN_STATUSES.join(', ')}.` },
+      { status: 400 },
+    )
+  }
+  const status = body.status
   const input = clip(body.input, MAX_INPUT_CHARS)
   const output = clip(body.output, MAX_OUTPUT_CHARS)
 
@@ -391,20 +425,27 @@ export async function POST(request: NextRequest) {
   // A run is attributed to an agent: the agent must exist and belong to
   // the caller, or the run is not recorded. Without this check any
   // authenticated user could write runs into another user's agent history.
-  if (typeof body.agentId === 'string' && body.agentId) {
-    const agentId = body.agentId.slice(0, 64)
-    if (ObjectId.isValid(agentId)) {
-      const db = await getDb()
-      const agent = await db.collection('agents').findOne({ _id: new ObjectId(agentId) })
-      if (!agent || String((agent as { userId?: unknown }).userId) !== auth.userId) {
-        return NextResponse.json({ error: 'Agent not found.' }, { status: 404 })
-      }
+  // Lane D: an invalid-format agentId used to skip the ownership check
+  // and be stored verbatim; agentName was caller-supplied. Now the id
+  // must be a real owned agent and the name comes from that agent.
+  let ownedAgentName: string | null = null
+  if (body.agentId !== undefined && body.agentId !== null && body.agentId !== '') {
+    if (typeof body.agentId !== 'string' || !ObjectId.isValid(body.agentId)) {
+      return NextResponse.json({ error: 'agentId must be a valid agent id.' }, { status: 400 })
     }
+    const db = await getDb()
+    const agent = await db
+      .collection('agents')
+      .findOne({ _id: new ObjectId(body.agentId), userId: auth.userId })
+    if (!agent) {
+      return NextResponse.json({ error: 'Agent not found.' }, { status: 404 })
+    }
+    ownedAgentName = typeof agent.name === 'string' ? clip(agent.name, 120) : null
   }
 
   const durationMs =
     kind === 'exec' && Number.isFinite(Number(body.durationMs))
-      ? Math.max(0, Math.round(Number(body.durationMs)))
+      ? Math.min(86_400_000, Math.max(0, Math.round(Number(body.durationMs))))
       : 0
 
   // Run-step-summary (Lane A, S1+S4): an optional per-step list from the
@@ -416,13 +457,13 @@ export async function POST(request: NextRequest) {
   const record = {
     userId: auth.userId,
     kind,
-    agentId: typeof body.agentId === 'string' ? body.agentId.slice(0, 64) : null,
-    agentName: typeof body.agentName === 'string' ? clip(body.agentName, 120) : null,
+    agentId: typeof body.agentId === 'string' && body.agentId ? body.agentId : null,
+    agentName: ownedAgentName,
     status,
     input,
     output,
     sourceCount: Number.isFinite(Number(body.sourceCount))
-      ? Math.max(0, Math.round(Number(body.sourceCount)))
+      ? Math.min(10_000, Math.max(0, Math.round(Number(body.sourceCount))))
       : 0,
     durationMs,
     provider: typeof body.provider === 'string' ? clip(body.provider, 60) : null,
@@ -441,8 +482,7 @@ export async function POST(request: NextRequest) {
       { status: 201 },
     )
   } catch (error) {
-    // Monitoring must not break the thing being monitored.
-    console.warn('[agents/runs] could not record run:', error)
-    return NextResponse.json({ ok: false }, { status: 201 })
+    logError('[agents/runs] could not record run:', error)
+    return NextResponse.json({ ok: false, error: 'The run could not be recorded.' }, { status: 500 })
   }
 }

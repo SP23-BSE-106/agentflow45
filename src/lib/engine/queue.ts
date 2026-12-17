@@ -77,6 +77,9 @@ export type QueueJob = {
   createdAt: Date
   updatedAt: Date
   finishedAt?: Date
+  /** Set on the returned object only (never stored) when an idempotent
+   * re-enqueue returned the existing job instead of creating one. */
+  deduplicated?: boolean
 }
 
 export type DeadLetterEntry = {
@@ -105,7 +108,7 @@ export async function ensureEngineIndexes(db?: Db): Promise<void> {
   try {
     const handle = await resolveDb(db)
     await handle.collection(ENGINE_QUEUE_COLLECTION).createIndex({ status: 1, nextAttemptAt: 1 })
-    await handle.collection(ENGINE_QUEUE_COLLECTION).createIndex({ userId: 1, idempotencyKey: 1 })
+    await handle.collection(ENGINE_QUEUE_COLLECTION).createIndex({ userId: 1, idempotencyKey: 1 }, { unique: true })
     await handle.collection(ENGINE_QUEUE_COLLECTION).createIndex({ runId: 1 })
     await handle.collection(ENGINE_DEAD_LETTER_COLLECTION).createIndex({ userId: 1, status: 1 })
   } catch {
@@ -148,7 +151,22 @@ export async function enqueueRun(
     userId: args.userId,
     idempotencyKey,
   })) as unknown as QueueJob | null
-  if (existing) return existing
+  if (existing) {
+    // Same key, different work is a caller bug, not a duplicate: handing
+    // back the other agent's job would report 'queued' for a run that
+    // will never happen.
+    if (
+      existing.agentId !== args.agentId ||
+      existing.engine !== args.engine ||
+      existing.input !== args.input
+    ) {
+      throw Object.assign(
+        new Error('That idempotency key was already used for a different run. Use a new key.'),
+        { status: 409 },
+      )
+    }
+    return { ...existing, deduplicated: true }
+  }
 
   const now = new Date()
   const job: QueueJob = {
@@ -163,7 +181,7 @@ export async function enqueueRun(
     opening: args.opening,
     status: 'queued',
     attempts: 0,
-    maxAttempts: args.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+    maxAttempts: Math.min(10, Math.max(1, Math.floor(args.maxAttempts ?? DEFAULT_MAX_ATTEMPTS) || DEFAULT_MAX_ATTEMPTS)),
     idempotencyKey,
     nextAttemptAt: now,
     leaseOwner: null,
@@ -172,8 +190,19 @@ export async function enqueueRun(
     createdAt: now,
     updatedAt: now,
   }
-  const result = await handleDb.collection(ENGINE_QUEUE_COLLECTION).insertOne(job as unknown as Record<string, unknown>)
-  return { ...job, _id: result.insertedId }
+  try {
+    const result = await handleDb.collection(ENGINE_QUEUE_COLLECTION).insertOne(job as unknown as Record<string, unknown>)
+    return { ...job, _id: result.insertedId }
+  } catch (error) {
+    const winner = (await handleDb.collection(ENGINE_QUEUE_COLLECTION).findOne({
+      userId: args.userId,
+      idempotencyKey,
+    })) as unknown as QueueJob | null
+    if (winner && winner.agentId === args.agentId && winner.input === args.input) {
+      return { ...winner, deduplicated: true }
+    }
+    throw error
+  }
 }
 
 /** One due, queued job, oldest first. Null when the queue is empty. */
@@ -278,7 +307,7 @@ export async function failJob(
   jobId: string,
   workerId: string,
   error: string,
-  options?: { baseBackoffMs?: number; now?: Date },
+  options?: { baseBackoffMs?: number; now?: Date; retryable?: boolean },
   db?: Db,
 ): Promise<FailJobOutcome> {
   const handleDb = await resolveDb(db)
@@ -291,9 +320,9 @@ export async function failJob(
   const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS
   const maxAttempts = job.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
 
-  if (attempts >= maxAttempts) {
-    await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
-      { _id: new ObjectId(jobId) },
+  if (attempts >= maxAttempts || options?.retryable === false) {
+    const deadUpdate = await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
+      { _id: new ObjectId(jobId), leaseOwner: workerId, status: 'leased' },
       {
         $set: {
           status: 'dead',
@@ -306,6 +335,9 @@ export async function failJob(
         },
       },
     )
+    if (deadUpdate.modifiedCount === 0) {
+      return { disposition: 'retry', attempts: job.attempts ?? 0, nextAttemptAt: now }
+    }
     await handleDb.collection(ENGINE_DEAD_LETTER_COLLECTION).insertOne({
       jobId: String(job._id ?? jobId),
       runId: job.runId ?? null,
@@ -337,7 +369,7 @@ export async function failJob(
   const delayMs = Math.min(MAX_BACKOFF_MS, baseBackoffMs * 2 ** (attempts - 1))
   const nextAttemptAt = new Date(now.getTime() + delayMs)
   await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
-    { _id: new ObjectId(jobId) },
+    { _id: new ObjectId(jobId), leaseOwner: workerId, status: 'leased' },
     {
       $set: {
         status: 'queued',
@@ -385,11 +417,19 @@ export async function recoverStaleJobs(
       // the orchestrator writes 'completed'/'cancelled', runWorkflow
       // writes 'success', statuses.ts writes 'canceled'.
       runStatus = String(run?.status ?? '')
-      terminal = ['completed', 'success', 'cancelled', 'canceled'].includes(runStatus)
+      // Orchestrate 'failed' runs resume from checkpoint by design;
+      // a failed runWorkflow run must never be re-executed.
+      terminal = ['completed', 'success', 'cancelled', 'canceled', 'crashed'].includes(runStatus) ||
+        (job.engine !== 'orchestrate' && ['failed', 'error'].includes(runStatus))
+    }
+    const staleFilter = {
+      _id: job._id as ObjectId,
+      status: 'leased',
+      leaseExpiresAt: { $lt: now },
     }
     if (terminal) {
-      await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
-        { _id: job._id as ObjectId },
+      const doneUpdate = await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
+        staleFilter,
         {
           $set: {
             status: 'done',
@@ -401,10 +441,10 @@ export async function recoverStaleJobs(
           },
         },
       )
-      completed += 1
+      if (doneUpdate.modifiedCount > 0) completed += 1
     } else {
-      await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
-        { _id: job._id as ObjectId },
+      const requeueUpdate = await handleDb.collection(ENGINE_QUEUE_COLLECTION).updateOne(
+        staleFilter,
         {
           $set: {
             status: 'queued',
@@ -416,7 +456,7 @@ export async function recoverStaleJobs(
           },
         },
       )
-      requeued += 1
+      if (requeueUpdate.modifiedCount > 0) requeued += 1
     }
   }
   return { requeued, completed }
@@ -471,7 +511,7 @@ export async function requeueDeadLetter(
     {
       userId: entry.userId,
       agentId: entry.agentId,
-      runId: entry.runId ?? null,
+      runId: entry.engine === 'orchestrate' ? (entry.runId ?? null) : null,
       engine: entry.engine,
       input: entry.input,
       mode: entry.mode,

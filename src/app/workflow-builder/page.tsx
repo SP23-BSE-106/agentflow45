@@ -58,6 +58,13 @@ import {
 import { mergeWorkflow } from "@/lib/workflow/mergeWorkflow";
 import { canonicalizeWorkflow, isExecutableNodeType, type WorkflowDefinition } from "@/lib/workflow/canonical";
 import { guestBlockedReason } from "@/lib/workflow/guestValidation";
+import {
+  builderGraphIssues,
+  canvasFromWorkflow,
+  workflowPayloadFromCanvas,
+  type GraphLevelFields,
+} from "@/lib/workflow/builderCheck";
+import { evaluateCondition } from "@/lib/workflow/condition";
 import dynamic from "next/dynamic";
 /**
  * M-3a (MERGE-8): the copilot loads on demand (C4 deferred). It only
@@ -217,9 +224,10 @@ const PLAIN_KIND_NAMES: Record<string, string> = {
   "Manual Trigger": "Button start",
   "Form Trigger": "Form start",
   "Error Trigger": "Error start",
-  "Execute Workflow Trigger": "Called by another flow",
+  "Execute Workflow Trigger": "Asked by another agent",
   "Respond To Webhook": "Reply to the link",
-  "Execute Workflow": "Run another flow",
+  "Execute Workflow": "Ask another agent",
+  "Ask a Teammate": "Ask another agent",
   "HTTP Request": "Web call",
   "Split In Batches": "In small groups",
   Code: "Run code",
@@ -515,47 +523,131 @@ function HeadersField({
   value: unknown;
   onChange: (next: Record<string, string>) => void;
 }) {
+  // Local text: a fully controlled box snapped back on every keystroke
+  // that was not yet valid JSON, so headers could only be pasted whole.
+  // Invalid text stays on screen with a plain hint and is not saved.
+  const shown = JSON.stringify(value ?? {}, null, 2);
+  const [text, setText] = React.useState(shown);
+  const [lastShown, setLastShown] = React.useState(shown);
+  const [emitted, setEmitted] = React.useState<string | null>(null);
+  const [invalid, setInvalid] = React.useState(false);
+  if (shown !== lastShown) {
+    setLastShown(shown);
+    if (shown !== emitted) {
+      setText(shown);
+      setInvalid(false);
+    }
+  }
   return (
     <div className="space-y-1.5">
       <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">Headers</label>
       <textarea
-        value={JSON.stringify(value ?? {}, null, 2)}
+        value={text}
         onChange={(e) => {
+          const next = e.target.value;
+          setText(next);
           try {
-            const parsed = JSON.parse(e.target.value);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) onChange(parsed);
+            const parsed = JSON.parse(next);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              setEmitted(JSON.stringify(parsed, null, 2));
+              setInvalid(false);
+              onChange(parsed);
+            } else {
+              setInvalid(true);
+            }
           } catch {
-            // Not valid JSON yet — wait for the next keystroke.
+            setInvalid(true);
           }
         }}
         spellCheck={false}
         placeholder={'{\n  "Accept": "application/json"\n}'}
         className="input min-h-20 w-full font-mono"
       />
-      <p className="text-[10px] text-muted">
-        Extra headers to send, as a JSON object. Never put a secret here — use a saved sign-in for auth.
-      </p>
+      {invalid ? (
+        <p className="text-[10px] text-[var(--danger)]">
+          That is not a valid JSON object yet — it is not saved until it is.
+        </p>
+      ) : (
+        <p className="text-[10px] text-muted">
+          Extra headers to send, as a JSON object. Never put a secret here — use a saved sign-in for auth.
+        </p>
+      )}
     </div>
   );
 }
 
-// Lane E (M18): teammate picker for the Ask-a-teammate `to` field — a
+/** A numeric step setting with local text, so typing "0." on the way
+ *  to "0.5" (or clearing the box) does not snap back. Commits the
+ *  parsed number, or undefined when cleared; the caller clamps. */
+function BuilderNumberField({
+  label,
+  value,
+  placeholder,
+  hint,
+  max,
+  onCommit,
+}: {
+  label: string;
+  value: number | undefined;
+  placeholder?: string;
+  hint?: string;
+  max?: number;
+  onCommit: (next: number | undefined) => void;
+}) {
+  const shown = value === undefined ? "" : String(value);
+  const [text, setText] = React.useState(shown);
+  const [lastShown, setLastShown] = React.useState(shown);
+  const [emitted, setEmitted] = React.useState<string | null>(null);
+  if (shown !== lastShown) {
+    setLastShown(shown);
+    if (shown !== emitted) setText(shown);
+  }
+  return (
+    <div className="space-y-1.5">
+      <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">{label}</label>
+      <input
+        type="text"
+        inputMode="decimal"
+        value={text}
+        placeholder={placeholder}
+        max={max}
+        onChange={(e) => {
+          const next = e.target.value;
+          setText(next);
+          if (next.trim() === "") {
+            setEmitted("");
+            onCommit(undefined);
+            return;
+          }
+          const parsed = Number(next);
+          if (Number.isNaN(parsed)) return; // stays on screen, not saved
+          setEmitted(String(parsed));
+          onCommit(parsed);
+        }}
+        className="input w-full text-xs"
+      />
+      {hint ? <p className="text-[10px] text-muted">{hint}</p> : null}
+    </div>
+  );
+}
+
+// Lane E (M18): agent picker for the Ask another agent step — a
 // dropdown of the user's agents instead of a bare id/name text field.
 // The stored value is the agent id. When the list cannot be loaded (no
-// teammates yet, or the fetch failed), or the stored value names a
-// teammate no longer listed (a role/name typed before the picker, or a
+// agentsToAsk yet, or the fetch failed), or the stored value names a
+// agent no longer listed (a role/name typed before the picker, or a
 // deleted agent), the field falls back to the plain text input / keeps
 // the stored value as an option — so the picker never hides or drops
 // what is already stored.
-const TeammatePickerField = ({
+const AgentPickerField = ({
   prop,
   value,
-  teammates,
+  agentsToAsk,
   onChange,
 }: {
   prop: NodeProperty;
   value: unknown;
-  teammates: Array<{ id: string; name: string; role?: string }>;
+  agentsToAsk: Array<{ id: string; name: string; role?: string }>;
   onChange: (next: unknown) => void;
 }) => {
   const label = (
@@ -568,7 +660,7 @@ const TeammatePickerField = ({
   const inputClass = "input w-full text-xs";
   const stored = typeof value === "string" ? value : "";
 
-  if (teammates.length === 0) {
+  if (agentsToAsk.length === 0) {
     return (
       <div className="space-y-1.5">
         {label}
@@ -580,18 +672,18 @@ const TeammatePickerField = ({
           className={inputClass}
         />
         {hint}
-        <p className="text-[10px] text-muted">No teammates loaded — type an agent id, role, or name.</p>
+        <p className="text-[10px] text-muted">No agents loaded — type an agent id, role, or name.</p>
       </div>
     );
   }
 
-  const storedKnown = stored === "" || teammates.some((t) => t.id === stored);
+  const storedKnown = stored === "" || agentsToAsk.some((t) => t.id === stored);
   return (
     <div className="space-y-1.5">
       {label}
       <select value={stored} onChange={(e) => onChange(e.target.value)} className={inputClass}>
-        <option value="">Pick a teammate…</option>
-        {teammates.map((t) => (
+        <option value="">Pick an agent to ask…</option>
+        {agentsToAsk.map((t) => (
           <option key={t.id} value={t.id}>
             {t.role ? `${t.name} (${t.role})` : t.name}
           </option>
@@ -606,8 +698,8 @@ const TeammatePickerField = ({
 // Merge (M18): workflow picker for the Execute Workflow step — the user's
 // own agents (each agent IS a workflow) from the same GET /api/agents list
 // the Ask picker uses. The stored value is the workflow id; the current
-// agent is already excluded from `teammates`, so a flow cannot pick itself
-// and recurse. Same fallback rule as the teammate picker: no list loaded,
+// agent is already excluded from `agentsToAsk`, so a flow cannot pick itself
+// and recurse. Same fallback rule as the agent picker: no list loaded,
 // or a stored id no longer listed, falls back to the plain text input /
 // keeps the stored value as an option — the picker never hides or drops
 // what is already stored.
@@ -640,11 +732,11 @@ const WorkflowPickerField = ({
           type="text"
           value={stored}
           onChange={(e) => onChange(e.target.value)}
-          placeholder="Workflow id"
+          placeholder="Agent id"
           className={inputClass}
         />
         {hint}
-        <p className="text-[10px] text-muted">No workflows loaded — type a workflow id.</p>
+        <p className="text-[10px] text-muted">No agents loaded — type an agent id.</p>
       </div>
     );
   }
@@ -654,7 +746,7 @@ const WorkflowPickerField = ({
     <div className="space-y-1.5">
       {label}
       <select value={stored} onChange={(e) => onChange(e.target.value)} className={inputClass}>
-        <option value="">Pick a workflow…</option>
+        <option value="">Pick an agent to ask…</option>
         {workflows.map((w) => (
           <option key={w.id} value={w.id}>
             {w.name}
@@ -673,9 +765,9 @@ const REGISTRY_GROUP_ORDER: Array<{ group: string; heading: string }> = [
   { group: "transform", heading: "Change things" },
   { group: "output", heading: "Finish" },
   { group: "organisation", heading: "Organise" },
-  // Lane E (M20): Ask-a-teammate lives in group 'team' — without this
-  // entry it was in the Add-step menu but missing from this sidebar.
-  { group: "team", heading: "Team" },
+  // Connected agents: the ask-another-agent step lives in group
+  // 'agent' — without this entry it would be missing from this sidebar.
+  { group: "agent", heading: "Connected agents" },
 ];
 
 // AF-005 (M2): the two legacy-only kinds have no registry description
@@ -694,51 +786,20 @@ const initialNodes: Node[] = [];
 const initialEdges: Edge[] = [];
 
 function mapWorkflowToCanvas(workflow: any) {
-  const mappedNodes: Node[] = (workflow?.nodes || []).map((n: any, i: number) => {
-    // A persisted registry type (e.g. 'webhook') restores as the same
-    // automation node — display name, machine name and version — instead
-    // of falling back to an LLM node.
-    const registryDesc = getNodeType(n.type);
-    const entry = registryDesc ? null : toCanvasType(n.type);
-    return {
-      id: n.id,
-      type: "customNode",
-      // Saved positions are restored; only nodes saved before positions
-      // were persisted fall back to the grid layout.
-      position:
-        typeof n.position?.x === "number" && typeof n.position?.y === "number"
-          ? { x: n.position.x, y: n.position.y }
-          // Column step 300: node cards are w-64 (256px), so the old 240
-          // step overlapped neighbours by 16px.
-          : { x: 260 + (i % 2) * 300, y: 80 + Math.floor(i / 2) * 180 },
-      data: {
-        label: n.name,
-        type: registryDesc ? registryDesc.displayName : entry!.type,
-        description: n.description,
-        // Node config (model, system prompt, RAG index, API URL, condition
-        // expression, per-node agent) rides on the canvas node so saving it
-        // back cannot silently drop what execution reads.
-        config: (n.config ?? {}) as Record<string, unknown>,
-        ...(registryDesc
-          ? {
-              nodeType: registryDesc.name,
-              registryVersion:
-                typeof n.version === "number" ? n.version : registryDesc.version,
-            }
-          : {}),
-      },
-    };
+  // The mapping itself is pure and tested (builderCheck); this wrapper
+  // only injects the registry/catalogue lookups. It also returns the
+  // graph-level fields so the load path can stash them for the next
+  // save instead of wiping them.
+  const mapped = canvasFromWorkflow(workflow, {
+    getRegistry: (type) => getNodeType(type) ?? null,
+    canvasEntry: (type) => toCanvasType(type),
+    toPersisted: toPersistedType,
   });
-
-  const mappedEdges: Edge[] = (workflow?.edges || []).map((e: any) => ({
-    id: e.id,
-    source: e.source,
-    target: e.target,
-    // Edge labels ('true'/'false') are what Condition nodes branch on.
-    label: typeof e.label === "string" ? e.label : undefined,
-  }));
-
-  return { nodes: mappedNodes, edges: mappedEdges };
+  return {
+    nodes: mapped.nodes as Node[],
+    edges: mapped.edges as Edge[],
+    graphLevel: mapped.graphLevel,
+  };
 }
 
 function WorkflowBuilderInner() {
@@ -786,9 +847,14 @@ function WorkflowBuilderInner() {
   // copy) — the PATCH rename rule reads it, so a real stored name is
   // never overwritten by a pasted prompt.
   const loadedAgentNameRef = React.useRef<string | null>(null);
+  // True only when the user typed a name into the review panel. A
+  // derived persona name must never overwrite a real stored name, but
+  // a name the user typed is a rename and must actually save.
+  const nameEditedRef = React.useRef(false);
 
   /** Set the in-force prompt + persona together (generate, rebuild, load). */
   const setBuilderIdentity = React.useCallback((prompt: string, persona: AgentPersona | null) => {
+    nameEditedRef.current = false;
     identityRef.current = { prompt, persona };
     setBuilderPersona(persona);
     setBuilderPrompt(prompt);
@@ -796,6 +862,7 @@ function WorkflowBuilderInner() {
 
   /** One field of the review panel changed — keep ref and panel in sync. */
   const patchBuilderPersona = React.useCallback((patch: Partial<AgentPersona>) => {
+    if (patch.name !== undefined) nameEditedRef.current = true;
     setBuilderPersona((prev) => {
       if (!prev) return prev;
       const next = { ...prev, ...patch };
@@ -813,7 +880,7 @@ function WorkflowBuilderInner() {
    * to restore.
    */
   const personaFromStoredAgent = React.useCallback(
-    (agent: { name?: unknown; prompt?: unknown; role?: unknown; systemPrompt?: unknown }): AgentPersona | null => {
+    (agent: { name?: unknown; prompt?: unknown; role?: unknown; systemPrompt?: unknown; greeting?: unknown }): AgentPersona | null => {
       const prompt = typeof agent?.prompt === "string" ? agent.prompt : "";
       const systemPrompt = typeof agent?.systemPrompt === "string" ? agent.systemPrompt : "";
       if (!prompt && !systemPrompt) return null;
@@ -826,7 +893,10 @@ function WorkflowBuilderInner() {
       return {
         name,
         role,
-        greeting: deriveGreeting(name, role, prompt || systemPrompt),
+        greeting:
+          typeof agent?.greeting === "string" && agent.greeting.trim()
+            ? agent.greeting
+            : deriveGreeting(name, role, prompt || systemPrompt),
         tone: deriveTone(prompt || systemPrompt),
         systemPrompt: systemPrompt || base.systemPrompt,
       };
@@ -850,11 +920,24 @@ function WorkflowBuilderInner() {
       if (persona) {
         fields.systemPrompt = persona.systemPrompt;
         fields.role = persona.role;
+        // The greeting is editable in the review panel and writable on
+        // the agent record; it used to be dropped on every save.
+        if (persona.greeting && persona.greeting.trim()) {
+          fields.greeting = persona.greeting;
+        }
       }
-      const resolvedName = resolveBuilderAgentName(agentNameFromQuery, persona?.name ?? null);
+      const typedName =
+        nameEditedRef.current && persona?.name && persona.name.trim()
+          ? persona.name.trim()
+          : null;
+      const resolvedName =
+        typedName ?? resolveBuilderAgentName(agentNameFromQuery, persona?.name ?? null);
       if (!forUpdate) {
         fields.name = resolvedName;
-      } else if (shouldSendNameOnUpdate(loadedAgentNameRef.current, persona?.name ?? null)) {
+      } else if (
+        typedName ||
+        shouldSendNameOnUpdate(loadedAgentNameRef.current, persona?.name ?? null)
+      ) {
         fields.name = resolvedName;
       }
       return fields;
@@ -1007,7 +1090,7 @@ function WorkflowBuilderInner() {
   ]);
   const [logs, setLogs] = React.useState<string[]>([
     "Canvas ready.",
-    "Waiting for a workflow — or ask the helper.",
+    "Waiting for an agent — or ask the helper.",
   ]);
 
   // ── Undo history ────────────────────────────────────────────────────────
@@ -1027,7 +1110,14 @@ function WorkflowBuilderInner() {
   // single undo snapshot on blur — only when the text actually changed.
   const labelEditStartRef = React.useRef<{ nodes: Node[]; edges: Edge[] } | null>(null);
   const labelEditKey = (nds: Node[]) =>
-    JSON.stringify(nds.map((n) => [n.id, n.data?.label ?? "", n.data?.description ?? ""]));
+    JSON.stringify(
+      nds.map((n) => [
+        n.id,
+        n.data?.label ?? "",
+        n.data?.description ?? "",
+        n.data?.config ?? {},
+      ]),
+    );
   const beginLabelEdit = React.useCallback(() => {
     if (!labelEditStartRef.current) {
       labelEditStartRef.current = { nodes, edges };
@@ -1038,6 +1128,30 @@ function WorkflowBuilderInner() {
     labelEditStartRef.current = null;
     if (!start) return;
     if (labelEditKey(start.nodes) === labelEditKey(nodes)) return;
+    // Renaming a step does not rewrite $node["Old name"] references in
+    // other steps' expressions — warn instead of letting them break
+    // silently at run time.
+    for (const before of start.nodes) {
+      const after = nodes.find((n) => n.id === before.id);
+      const oldName = String(before.data?.label ?? "").trim();
+      const newName = String(after?.data?.label ?? "").trim();
+      if (!after || !oldName || oldName === newName) continue;
+      const needleA = `$node["${oldName}"]`;
+      const needleB = `$node['${oldName}']`;
+      const referencing = nodes.filter(
+        (n) =>
+          n.id !== before.id &&
+          JSON.stringify(n.data?.config ?? {}).includes(needleA) ||
+          (n.id !== before.id &&
+            JSON.stringify(n.data?.config ?? {}).includes(needleB)),
+      );
+      if (referencing.length > 0) {
+        setLogs((prev) => [
+          ...prev,
+          `Renamed '${oldName}' to '${newName}'. ${referencing.length} step(s) still refer to $node["${oldName}"] — update those expressions to the new name.`,
+        ]);
+      }
+    }
     historyRef.current.push(start);
     if (historyRef.current.length > 50) historyRef.current.shift();
     setCanUndo(true);
@@ -1075,6 +1189,38 @@ function WorkflowBuilderInner() {
     prevGraphRef.current = { nodes, edges };
   }, [nodes, edges, renameRequest]);
 
+  // Keyboard shortcuts the toolbar buttons advertise in their titles:
+  // Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl+Y redo, Ctrl/Cmd+S save.
+  // Never while typing in a field — there Ctrl+Z is the field's own.
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === "z" && !event.shiftKey) {
+        event.preventDefault();
+        handleUndo();
+      } else if ((key === "z" && event.shiftKey) || key === "y") {
+        event.preventDefault();
+        handleRedo();
+      } else if (key === "s") {
+        event.preventDefault();
+        void handleSaveDraft();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  });
+
   /** Close the floating add-node menu when clicking anywhere outside it. */
   React.useEffect(() => {
     if (!addMenuOpen) return undefined;
@@ -1100,23 +1246,24 @@ function WorkflowBuilderInner() {
   // values set via API. A ref, not state: the values are never rendered.
   // (The stash line and the ref itself sit outside buildWorkflowPayload's
   // own lines — they are Lane E's M13 change, flagged in the lane report.)
-  const graphLevelRef = React.useRef<{
-    pinData?: Record<string, unknown>;
-    variables?: Record<string, unknown>;
-    errorWorkflowId?: string;
-  }>({});
+  const graphLevelRef = React.useRef<GraphLevelFields>({});
+  // Set when the saved agent could not be loaded: the canvas is NOT
+  // the agent's graph, so server saves are blocked until a reload —
+  // autosaving the empty canvas would wipe the real workflow.
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const loadFailedRef = React.useRef(false);
   // One save at a time: autosave and manual save share this lock so two
   // concurrent PATCHes cannot last-writer-win each other.
   const saveInFlightRef = React.useRef(false);
   // Input the Run button executes the workflow with (POST /api/execute).
-  const [runInput, setRunInput] = React.useState("Run the workflow and summarise what each step did.");
+  const [runInput, setRunInput] = React.useState("Run this agent and summarise what each step did.");
 
-  // Lane E (M18): teammates for the Ask-a-teammate picker — the user's own
+  // Lane E (M18): agents for the Ask another agent picker — the user's own
   // agents from GET /api/agents (id + name + role). Fetched once, the first
   // time an Ask node is selected; a failed fetch leaves the list empty and
   // the picker falls back to the plain text field.
-  const [teammates, setTeammates] = React.useState<Array<{ id: string; name: string; role?: string }>>([]);
-  const teammatesLoadedRef = React.useRef(false);
+  const [agentsToAsk, setAgentsToAsk] = React.useState<Array<{ id: string; name: string; role?: string }>>([]);
+  const agentsToAskLoadedRef = React.useRef(false);
 
   // ── Guest vs logged-in ───────────────────────────────────────────────
   // Whether this browser holds a signed-in user decides where saves go:
@@ -1137,12 +1284,15 @@ function WorkflowBuilderInner() {
       const res = await fetch("/api/auth/me", { credentials: "include" });
       const data = (await res.json().catch(() => ({}))) as { user?: unknown };
       const loggedIn = Boolean(data?.user);
-      isLoggedInRef.current = loggedIn;
+      // Cache only a definite answer: a 5xx with no user is not proof
+      // of a guest, and caching it would divert every later save to
+      // this browser for the rest of the session.
+      if (loggedIn || res.status === 401) isLoggedInRef.current = loggedIn;
       return loggedIn;
     } catch {
-      // Unreachable auth check: treat as a guest so no server save is
-      // attempted, and the browser copy still keeps the work safe.
-      isLoggedInRef.current = false;
+      // Unreachable auth check: treat as a guest for this save so no
+      // server save is attempted, but do not cache it — the next save
+      // asks again.
       return false;
     }
   }, []);
@@ -1178,7 +1328,11 @@ function WorkflowBuilderInner() {
     const loadWorkflow = (workflow: any) => {
       console.log("[LOAD] Loading workflow:", workflow);
       loadedAgentIdRef.current = agentId ?? null;
-      const { nodes: mappedNodes, edges: mappedEdges } = mapWorkflowToCanvas(workflow);
+      loadFailedRef.current = false;
+      setLoadError(null);
+      const { nodes: mappedNodes, edges: mappedEdges, graphLevel } =
+        mapWorkflowToCanvas(workflow);
+      graphLevelRef.current = graphLevel;
       // The loaded graph becomes the new baseline: undo should not be able to
       // wipe it back to an empty canvas.
       historyRef.current = [];
@@ -1188,7 +1342,7 @@ function WorkflowBuilderInner() {
       setEdges(mappedEdges);
       workflowLoadedFromStorage.current = true;
       initialLoadDone.current = false; // Reset so auto-save will trigger after load
-      setLogs((prev) => [...prev, "Workflow loaded."]);
+      setLogs((prev) => [...prev, "Agent loaded."]);
     };
 
     if (workflowFromQuery) {
@@ -1203,6 +1357,10 @@ function WorkflowBuilderInner() {
         return;
       } catch (error) {
         console.error("[ERROR] Failed to parse workflow from query:", error);
+        setLogs((prev) => [
+          ...prev,
+          "The agent in this link could not be read — showing what was saved instead.",
+        ]);
       }
     }
 
@@ -1222,6 +1380,10 @@ function WorkflowBuilderInner() {
         if (typeof window !== "undefined") {
           window.sessionStorage.removeItem("pendingWorkflow");
         }
+        setLogs((prev) => [
+          ...prev,
+          "The agent handed over from the previous page could not be read.",
+        ]);
       }
     }
 
@@ -1247,7 +1409,7 @@ function WorkflowBuilderInner() {
         } else if (typeof storedGuest.prompt === "string" && storedGuest.prompt.trim()) {
           setBuilderIdentity(storedGuest.prompt, derivePersona(storedGuest.prompt));
         }
-        setLogs((prev) => [...prev, "Loaded the workflow saved in this browser."]);
+        setLogs((prev) => [...prev, "Loaded the agent saved in this browser."]);
         return;
       }
     }
@@ -1263,7 +1425,17 @@ function WorkflowBuilderInner() {
     fetch(`/api/agents/${agentId}`, {
       credentials: 'include',
     })
-      .then((res) => res.json())
+      .then(async (res) => {
+        const agent = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(
+            typeof agent?.error === "string" && agent.error
+              ? agent.error
+              : `the server answered ${res.status}`,
+          );
+        }
+        return agent;
+      })
       .then((agent) => {
         console.log("[LOAD] Agent data:", agent);
         // Job 6 (S1/S2): the agent's state rides on the same GET, so the
@@ -1297,15 +1469,28 @@ function WorkflowBuilderInner() {
           });
           setLogs((prev) => [...prev, `Loaded the saved flow for ${agent.name}.`]);
         } else {
+          // A real agent with no workflow yet: an empty canvas is the
+          // truth. Reset the autosave gate so merely opening it does
+          // not save an empty graph over anything.
           console.log("[LOAD] No workflow found in agent");
+          if (typeof agent?.name === "string") loadedAgentNameRef.current = agent.name;
+          graphLevelRef.current = {};
           setNodes([]);
           setEdges([]);
           workflowLoadedFromStorage.current = true;
+          initialLoadDone.current = false;
         }
       })
       .catch((err) => {
         console.error("[ERROR] Failed to load agent workflow:", err);
-        setLogs((prev) => [...prev, "Couldn't load the saved workflow."]);
+        // Honest failure: this empty canvas is NOT the saved agent.
+        // Block server saves so autosave cannot wipe the real graph.
+        loadFailedRef.current = true;
+        const reason = err instanceof Error ? err.message : "unknown error";
+        setLoadError(
+          `Couldn't load the saved workflow (${reason}). Nothing here is saved over it — reload the page to try again.`,
+        );
+        setLogs((prev) => [...prev, `Couldn't load the saved workflow: ${reason}`]);
       });
   }, [agentId, searchParams, setNodes, setEdges]);
 
@@ -1318,37 +1503,28 @@ function WorkflowBuilderInner() {
   // gets saved is what runs.
   const buildWorkflowPayload = () => {
     const draftName = (agentNameFromQuery || "Untitled Draft").trim() || "Untitled Draft";
-    return {
-      name: draftName,
-      description: "Workflow saved from the visual builder.",
-      // Lane E (M13): carry the graph-level fields the builder never edits
-      // back onto the saved graph. Absent stays absent — never invent an
-      // empty value for a field the loaded graph did not have.
-      ...(graphLevelRef.current.pinData !== undefined ? { pinData: graphLevelRef.current.pinData } : {}),
-      ...(graphLevelRef.current.variables !== undefined ? { variables: graphLevelRef.current.variables } : {}),
-      ...(graphLevelRef.current.errorWorkflowId !== undefined
-        ? { errorWorkflowId: graphLevelRef.current.errorWorkflowId }
-        : {}),
-      nodes: nodes.map((node) => ({
-        id: node.id,
-        name: node.data?.label ?? "Untitled",
-        // Registry nodes persist under their machine name (data.nodeType),
-        // with the registry version, so loading them back restores the
-        // same node instead of an LLM node.
-        type: toPersistedType(node.data?.type, node.data?.nodeType as string | undefined),
-        ...(typeof node.data?.registryVersion === "number"
-          ? { version: node.data.registryVersion }
-          : {}),
-        description: node.data?.description ?? "",
-        config: ((node.data?.config ?? {}) as Record<string, unknown>),
-        position: { x: node.position.x, y: node.position.y },
-      })),
-      edges: edges.map((edge) => ({
-        id: edge.id,
-        source: edge.source,
-        target: edge.target,
-        label: typeof edge.label === "string" ? edge.label : undefined,
-      })),
+    return workflowPayloadFromCanvas(
+      nodes as never,
+      edges as never,
+      draftName,
+      graphLevelRef.current,
+      { toPersisted: toPersistedType },
+    ) as {
+      name: string;
+      description: string;
+      nodes: Array<{
+        id: string;
+        name: string;
+        type: string;
+        version?: number;
+        description: string;
+        config: Record<string, unknown>;
+        position: { x: number; y: number };
+      }>;
+      edges: Array<{ id: string; source: string; target: string; label?: string }>;
+      pinData?: Record<string, unknown>;
+      variables?: Record<string, unknown>;
+      errorWorkflowId?: string;
     };
   };
 
@@ -1408,7 +1584,7 @@ function WorkflowBuilderInner() {
     const { nodes: mappedNodes, edges: mappedEdges } = mapWorkflowToCanvas(definition);
     setNodes(mappedNodes);
     setEdges(mappedEdges);
-    setLogs((prev) => [...prev, "Copilot applied a workflow change."]);
+    setLogs((prev) => [...prev, "Copilot applied a change to this agent."]);
   }, [setNodes, setEdges]);
 
   /** Merge a config patch into the selected node's saved config. */
@@ -1439,6 +1615,15 @@ function WorkflowBuilderInner() {
   ) => {
     if (!selectedNode) return;
     const id = selectedNode.id;
+    // A settings save is an edit like any other: snapshot first so
+    // Undo reverts it instead of jumping past it to a structural edit.
+    historyRef.current.push({ nodes, edges });
+    if (historyRef.current.length > 50) historyRef.current.shift();
+    setCanUndo(true);
+    if (redoRef.current.length > 0) {
+      redoRef.current = [];
+      setCanRedo(false);
+    }
     setNodes((nds) =>
       nds.map((n) =>
         n.id === id
@@ -1476,20 +1661,20 @@ function WorkflowBuilderInner() {
     return getNodeType(nodeType, version) ?? null;
   }, [selectedNode]);
 
-  // Lane E (M18): load the teammate list when an Ask node is selected.
+  // Lane E (M18): load the agent list when an Ask another agent step is selected.
   // The current agent is excluded — it cannot ask itself. A failed load
   // leaves the guard unset so a later selection retries.
   // Merge (M18): the same agent list also feeds the Execute Workflow picker,
   // so the fetch fires for that step too (not only Ask).
   React.useEffect(() => {
     if (selectedNode?.data?.nodeType !== "ask" && selectedNode?.data?.nodeType !== "executeWorkflow") return;
-    if (teammatesLoadedRef.current) return;
+    if (agentsToAskLoadedRef.current) return;
     fetch("/api/agents", { credentials: "include" })
       .then((res) => (res.ok ? res.json() : null))
       .then((list) => {
         if (!Array.isArray(list)) return;
-        teammatesLoadedRef.current = true;
-        setTeammates(
+        agentsToAskLoadedRef.current = true;
+        setAgentsToAsk(
           list
             .filter((a: any) => a && typeof a?._id === "string" && a._id !== agentId)
             .map((a: any) => ({
@@ -1538,6 +1723,17 @@ function WorkflowBuilderInner() {
   const [lastSavedTime, setLastSavedTime] = React.useState<Date | null>(null);
   const initialLoadDone = React.useRef(false);
   const unsavedChanges = React.useRef(false);
+  // The latest canvas, readable from a save that started earlier: a
+  // save may only claim "Saved" (and clear the unsaved flag) when the
+  // graph it sent is still the graph on screen. An edit made while a
+  // save was in flight used to be silently marked saved.
+  const latestCanvasRef = React.useRef({ nodes, edges, builderPersona });
+  latestCanvasRef.current = { nodes, edges, builderPersona };
+  const canvasFingerprint = (
+    nds: Node[],
+    eds: Edge[],
+    persona: AgentPersona | null,
+  ) => JSON.stringify({ nds, eds, persona });
 
   React.useEffect(() => {
     // Skip the very first render (initial load / workflow fetch)
@@ -1557,8 +1753,25 @@ function WorkflowBuilderInner() {
     console.log("[AUTO-SAVE] Unsaved changes detected:", nodes.length, "nodes");
 
     const timer = setTimeout(async () => {
-      if (saveInFlightRef.current) return;
+      if (loadFailedRef.current) {
+        // The saved agent never loaded; this canvas is not it.
+        setAutoSaveError("Not saved: the saved agent failed to load. Reload the page.");
+        setAutoSaveStatus("error");
+        return;
+      }
+      // A save already in flight must not swallow this one: wait for
+      // it, then save this (newer) graph. Dropping the timer here
+      // used to lose the edit while the header said Saved.
+      for (let waited = 0; saveInFlightRef.current && waited < 30000; waited += 250) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (saveInFlightRef.current) {
+        setAutoSaveError("Not saved yet: an earlier save is still running. It will retry on your next change.");
+        setAutoSaveStatus("error");
+        return;
+      }
       saveInFlightRef.current = true;
+      const savingFingerprint = canvasFingerprint(nodes, edges, builderPersona);
       setAutoSaveStatus("saving");
       // Computed outside `try` so a thrown request can still name what it was
       // talking to — a bare "Error:" tells you nothing about which call failed.
@@ -1666,12 +1879,22 @@ function WorkflowBuilderInner() {
             params.set("agentName", data.name || resolvedName);
             router.replace(`${window.location.pathname}?${params.toString()}`);
           }
-          setAutoSaveStatus("saved");
-          setAutoSaveError(null);
-          setLastSavedTime(new Date());
-          unsavedChanges.current = false;
-          // Reset to idle after 2s
-          setTimeout(() => setAutoSaveStatus("idle"), 2000);
+          const latest = latestCanvasRef.current;
+          if (
+            canvasFingerprint(latest.nodes, latest.edges, latest.builderPersona) ===
+            savingFingerprint
+          ) {
+            setAutoSaveStatus("saved");
+            setAutoSaveError(null);
+            setLastSavedTime(new Date());
+            unsavedChanges.current = false;
+            // Reset to idle after 2s
+            setTimeout(() => setAutoSaveStatus("idle"), 2000);
+          } else {
+            // Edited while saving: the newer graph is not saved yet.
+            // Its own autosave timer is already queued behind this one.
+            setAutoSaveStatus("saving");
+          }
         } else {
           const raw = await res.text().catch(() => "");
           let reason = raw.slice(0, 400);
@@ -2100,17 +2323,14 @@ function WorkflowBuilderInner() {
     );
     const knownTypes = new Set([...NODE_CATALOG.map((entry) => entry.type), ...registryDisplayNames]);
     const nodeIds = new Set(nodes.map((node) => node.id));
-    const linked = new Set<string>();
 
     if (nodes.length === 0) issues.push("the canvas is empty — add a step first");
 
-    for (const edge of edges) {
-      linked.add(edge.source);
-      linked.add(edge.target);
-      if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
-        issues.push(`a connection points at a step that no longer exists`);
-      }
-    }
+    // One shared statement of the graph-shape rules (builderCheck):
+    // unlinked steps with the form-definition exemption the badge
+    // shows, duplicate ids/connections, self-loops, wires into a
+    // starting step, and branch labels the executor would not follow.
+    issues.push(...builderGraphIssues(nodes as never, edges as never));
 
     const typeCounts = new Map<string, number>();
     // R5(b)/R5(c) (eval-fix Lane 4): the check refuses, before anything
@@ -2143,9 +2363,6 @@ function WorkflowBuilderInner() {
           }
         }
       }
-      if (nodes.length > 1 && !linked.has(node.id)) {
-        issues.push(`'${labelOf(node) || node.id}' is not connected to anything`);
-      }
     }
 
     if (nodes.length > 0) {
@@ -2154,19 +2371,6 @@ function WorkflowBuilderInner() {
       if (!hasStarter) issues.push("nothing starts the flow — add a starting step (a Start step, or a link that starts it)");
       const hasFinisher = typeCounts.has("Output") || typeCounts.has("Respond To Webhook");
       if (!hasFinisher) issues.push("no final step — the flow never gives an answer");
-    }
-
-    // Branching needs labelled edges: the executor follows the edge whose
-    // label matches the outcome ('true'/'false' for Condition and If, the
-    // case value for Switch), and an unlabelled branch is a coin flip, so
-    // flag it here.
-    for (const node of nodes) {
-      const nodeType = typeOf(node);
-      if (nodeType !== "Condition" && nodeType !== "If" && nodeType !== "Switch") continue;
-      const outgoing = edges.filter((e) => e.source === node.id);
-      if (outgoing.length > 1 && outgoing.some((e) => !String(e.label ?? "").trim())) {
-        issues.push(`'${labelOf(node) || node.id}' (Choice) has a connection out with no label — pick Yes or No for each way out`);
-      }
     }
 
     // Kahn's algorithm: any node that never reaches indegree 0 sits on a cycle,
@@ -2214,13 +2418,13 @@ function WorkflowBuilderInner() {
 
     // The graph compiles. Save it, then execute what is on the canvas —
     // never an older saved graph.
-    const input = runInput.trim() || "Run the workflow.";
+    const input = runInput.trim() || "Run this agent.";
     if (!agentId) {
       // Guest Run: no account, so there is nothing to save — run the canvas
       // as-is, statelessly, through POST /api/execute with the workflow
       // itself. The step-by-step record renders exactly like a signed-in
       // run; guest runs are simply never written to past runs.
-      setLogs((prev) => [...prev, `[Run] Running your workflow with: "${input.slice(0, 120)}${input.length > 120 ? "…" : ""}"`]);
+      setLogs((prev) => [...prev, `[Run] Running ${resolveBuilderAgentName(agentNameFromQuery, builderPersona?.name ?? null)} with: "${input.slice(0, 120)}${input.length > 120 ? "…" : ""}"`]);
       // M5: a guest's only key is the browser BYOK key — send it with the
       // run (the guest branch of /api/execute already accepts agentKey).
       const byokKey = loadByokKey();
@@ -2277,7 +2481,7 @@ function WorkflowBuilderInner() {
     setLogs((prev) => [...prev, `[Test] Saving your work, then testing the draft with: "${input.slice(0, 120)}${input.length > 120 ? "…" : ""}"`, "[Test] This is a test — the live version is untouched."]);
     const savedId = await saveDraftInternal();
     if (!savedId) {
-      setLogs((prev) => [...prev, "[Test] ✗ Could not save the workflow, so nothing ran. Fix the save error above and try again."]);
+      setLogs((prev) => [...prev, "[Test] ✗ Could not save the agent, so nothing ran. Fix the save error above and try again."]);
       setIsRunning(false);
       return;
     }
@@ -2374,6 +2578,11 @@ function WorkflowBuilderInner() {
    * action: it switches the live copy on and off without re-snapshotting.
    */
   const handleDeploy = async () => {
+    if (!(isLoggedInRef.current ?? (await checkLoggedIn()))) {
+      setSaveMessage("Log in to make this live — as a guest it is saved in this browser only.");
+      setLogs((prev) => [...prev, "[Live] ✗ Log in to make this live. Nothing went live."]);
+      return;
+    }
     setSaveBusy(true);
     setIssuedAppKey(null);
     try {
@@ -2479,7 +2688,12 @@ function WorkflowBuilderInner() {
    */
   const handleAddRegistryNode = (desc: NodeDescription) => {
     const config: Record<string, unknown> = {};
-    for (const prop of desc.properties) config[prop.name] = prop.default;
+    for (const prop of desc.properties) {
+      config[prop.name] =
+        prop.default && typeof prop.default === "object"
+          ? JSON.parse(JSON.stringify(prop.default))
+          : prop.default;
+    }
     const label = uniqueLabel(nodes, desc.displayName);
     const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "node";
     let counter = nodes.length + 1;
@@ -2544,9 +2758,10 @@ function WorkflowBuilderInner() {
   const handleDuplicateSelection = () => {
     if (selectedNodes.length === 0) return;
     const idMap = new Map<string, string>();
-    const copies: Node[] = selectedNodes.map((node) => {
+    const copies: Node[] = [];
+    for (const node of selectedNodes) {
       const base = labelOf(node) || "Step";
-      const label = uniqueLabel(nodes, `${base} copy`);
+      const label = uniqueLabel([...nodes, ...copies], `${base} copy`);
       const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "node";
       let counter = nodes.length + 1;
       let id = `n_${slug}_${counter}`;
@@ -2556,18 +2771,23 @@ function WorkflowBuilderInner() {
       }
       idMap.set(node.id, id);
       // Strip the run-state keys — a fresh copy, never the live data.
+      // Config is deep-cloned so editing the copy can never reach
+      // back into the original through a shared nested object.
       const restData = { ...((node.data ?? {}) as Record<string, unknown>) };
       delete restData.runState;
       delete restData.runError;
       delete restData.runMs;
-      return {
+      if (restData.config && typeof restData.config === "object") {
+        restData.config = JSON.parse(JSON.stringify(restData.config));
+      }
+      copies.push({
         ...node,
         id,
         position: { x: node.position.x + 40, y: node.position.y + 40 },
         selected: true,
         data: { ...restData, label },
-      };
-    });
+      });
+    }
     const copiedEdges: Edge[] = edges
       .filter((e) => idMap.has(e.source) && idMap.has(e.target))
       .map((e, i) => ({
@@ -2632,6 +2852,11 @@ function WorkflowBuilderInner() {
    * graph. Shares the autosave lock and sends credentials like autosave does.
    */
   const saveDraftInternal = async (): Promise<string | null> => {
+    if (loadFailedRef.current) {
+      throw new Error(
+        "Not saved: the saved agent failed to load, so this canvas is not it. Reload the page.",
+      );
+    }
     if (saveInFlightRef.current) {
       // A save is already running; wait for it instead of firing a second one.
       for (let i = 0; i < 50 && saveInFlightRef.current; i++) {
@@ -2640,6 +2865,7 @@ function WorkflowBuilderInner() {
       if (saveInFlightRef.current) return null;
     }
     saveInFlightRef.current = true;
+    const savingFingerprint = canvasFingerprint(nodes, edges, builderPersona);
     const identityFields = builderIdentitySaveFields(Boolean(agentId));
     const resolvedName = resolveBuilderAgentName(
       agentNameFromQuery,
@@ -2694,7 +2920,10 @@ function WorkflowBuilderInner() {
       }
 
       const savedId = (data?._id as string | undefined) ?? agentId ?? null;
-      if (savedId) loadedAgentIdRef.current = savedId;
+      if (!savedId) {
+        throw new Error("The server answered without an agent id, so the save cannot be confirmed.");
+      }
+      loadedAgentIdRef.current = savedId;
       if (typeof data?.name === "string") loadedAgentNameRef.current = data.name;
       if (data?._id && typeof window !== "undefined") {
         const params = new URLSearchParams(window.location.search);
@@ -2703,11 +2932,17 @@ function WorkflowBuilderInner() {
         router.replace(`${window.location.pathname}?${params.toString()}`);
       }
 
-      setAutoSaveStatus("saved");
-      setAutoSaveError(null);
-      setLastSavedTime(new Date());
-      unsavedChanges.current = false;
-      setTimeout(() => setAutoSaveStatus("idle"), 2000);
+      const latest = latestCanvasRef.current;
+      if (
+        canvasFingerprint(latest.nodes, latest.edges, latest.builderPersona) ===
+        savingFingerprint
+      ) {
+        setAutoSaveStatus("saved");
+        setAutoSaveError(null);
+        setLastSavedTime(new Date());
+        unsavedChanges.current = false;
+        setTimeout(() => setAutoSaveStatus("idle"), 2000);
+      }
       return savedId;
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Failed to save draft.";
@@ -2891,6 +3126,7 @@ function WorkflowBuilderInner() {
       const { mapped, persona } = await fetchGeneratedWorkflow(prompt);
       // N2: the rebuilt agent's identity is the generated persona.
       setBuilderIdentity(prompt, persona);
+      graphLevelRef.current = mapped.graphLevel;
       setNodes(mapped.nodes);
       setEdges(mapped.edges);
       // FP1: a rebuild intentionally removes the pre-existing steps, so
@@ -3173,7 +3409,7 @@ function WorkflowBuilderInner() {
             <p className="text-xs font-semibold text-[var(--text)]">Rebuild from scratch?</p>
             <p className="text-[11px] text-muted leading-relaxed">
               This removes these {rebuildConfirm.length} step{rebuildConfirm.length === 1 ? "" : "s"} and
-              replaces them with a fresh workflow:
+              replaces them with a fresh agent:
             </p>
             <ul className="list-disc pl-4 text-[11px] text-muted leading-relaxed break-words">
               {rebuildConfirm.map((step) => (
@@ -3207,7 +3443,7 @@ function WorkflowBuilderInner() {
             title={
               nodes.length === 0
                 ? "Add a step first — there is nothing to rebuild from"
-                : "Replace the whole canvas with a fresh workflow (asks first)"
+                : "Replace the whole canvas with a fresh agent (asks first)"
             }
           >
             Rebuild from scratch
@@ -3266,7 +3502,7 @@ function WorkflowBuilderInner() {
           <textarea
             value={runInput}
             onChange={(e) => setRunInput(e.target.value)}
-            placeholder="What should this workflow do?"
+            placeholder="What should this agent do?"
             className="textarea h-16 w-full"
           />
           <p className="text-[10px] text-muted">Run saves your work first, then runs it for real.</p>
@@ -3299,12 +3535,25 @@ function WorkflowBuilderInner() {
       </AnimatePresence>
       {/* C2c: Files — the agent's knowledge files, docked in the builder
           between the inspector and the helper, so files are managed where
-          the workflow is edited. On a narrow canvas this rides the same
+          the agent is edited. On a narrow canvas this rides the same
           in-flow section as the helper below. */}
       {filesPanelOpen && (
         <div className="flex max-h-[45%] shrink-0 flex-col">
           <FilesPanel
             onClose={() => setFilesPanelOpen(false)}
+            selectedDocumentIds={nodes.flatMap((n) => {
+              const config = (n.data?.config ?? {}) as Record<string, unknown>;
+              const ids = Array.isArray(config.documentIds)
+                ? config.documentIds.filter((id): id is string => typeof id === 'string')
+                : [];
+              const single = typeof config.documentId === 'string' ? config.documentId : '';
+              return single && !['all', 'default'].includes(single.toLowerCase()) ? [...ids, single] : ids;
+            })}
+            readsAllFiles={nodes.some((n) => {
+              const config = (n.data?.config ?? {}) as Record<string, unknown>;
+              const single = typeof config.documentId === 'string' ? config.documentId : '';
+              return ['all', 'default'].includes(single.toLowerCase());
+            })}
             onDetachDocument={(documentId) =>
               setNodes((nds) =>
                 nds.map((n) => {
@@ -3314,6 +3563,14 @@ function WorkflowBuilderInner() {
                   }
                   if (config.documentId === documentId) config.documentId = undefined;
                   if (config.ragIndex === documentId) config.ragIndex = undefined;
+                  // Detaching from an All-your-files step: the sentinel
+                  // must go too, or the agent would keep reading the
+                  // file the user just removed (false success).
+                  const single = typeof config.documentId === 'string' ? config.documentId : '';
+                  if (['all', 'default'].includes(single.toLowerCase())) {
+                    config.documentId = undefined;
+                    config.documentIds = [];
+                  }
                   return { ...n, data: { ...n.data, config } };
                 }),
               )
@@ -3374,7 +3631,11 @@ function WorkflowBuilderInner() {
   // onClose deselects the step (the sheet/scrim and the docked
   // panel both close through it).
   const renderStepSettings = (onClose?: () => void) => (
-    <div className="flex-grow flex flex-col min-h-0 text-left select-none">
+    <div
+      className="flex-grow flex flex-col min-h-0 text-left select-none"
+      onFocusCapture={beginLabelEdit}
+      onBlurCapture={commitLabelEdit}
+    >
       <div className="p-4 border-b border-[var(--border)] flex items-center justify-between">
         <span className="text-xs font-bold text-[var(--text)] uppercase tracking-wide">Step settings</span>
         {onClose && (
@@ -3490,7 +3751,7 @@ function WorkflowBuilderInner() {
                         <p className="text-[10px] text-muted">
                           Your key is kept only for this tab — it is cleared when this tab closes, and
                           any script on this site could read it while the tab is open. It is sent when
-                          you press Run and is never saved in the workflow. For a Custom service, type
+                          you press Run and is never saved in the agent. For a Custom service, type
                           the key first, then the web address.
                         </p>
                       )}
@@ -3506,42 +3767,26 @@ function WorkflowBuilderInner() {
                     className="textarea h-24 w-full text-xs"
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">Max tokens</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={typeof selectedConfig.maxTokens === "number" ? selectedConfig.maxTokens : ""}
-                    onChange={(e) => {
-                      const n = e.target.value === "" ? undefined : Math.max(1, Math.floor(Number(e.target.value) || 0));
-                      updateSelectedConfig({ maxTokens: n });
-                    }}
-                    placeholder="1200"
-                    className="input w-full text-xs"
-                  />
-                  <p className="text-[10px] text-muted">
-                    Longest answer this step may write. Leave empty for the usual 1200.
-                  </p>
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">Temperature</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={2}
-                    step={0.1}
-                    value={typeof selectedConfig.temperature === "number" ? selectedConfig.temperature : ""}
-                    onChange={(e) => {
-                      const n = e.target.value === "" ? undefined : Math.min(2, Math.max(0, Number(e.target.value) || 0));
-                      updateSelectedConfig({ temperature: n });
-                    }}
-                    placeholder="0.4"
-                    className="input w-full text-xs"
-                  />
-                  <p className="text-[10px] text-muted">
-                    How adventurous the answers are: 0 is focused, 2 is wild. Leave empty for the usual 0.4.
-                  </p>
-                </div>
+                <BuilderNumberField
+                  label="Max tokens"
+                  value={typeof selectedConfig.maxTokens === "number" ? selectedConfig.maxTokens : undefined}
+                  placeholder="1200"
+                  hint="Longest answer this step may write. Leave empty for the usual 1200."
+                  onCommit={(n) =>
+                    updateSelectedConfig({
+                      maxTokens: n === undefined ? undefined : Math.max(1, Math.floor(n)),
+                    })
+                  }
+                />
+                <BuilderNumberField
+                  label="Temperature"
+                  value={typeof selectedConfig.temperature === "number" ? selectedConfig.temperature : undefined}
+                  placeholder="0.4"
+                  hint="How adventurous the answers are: 0 is focused, 2 is wild. Leave empty for the usual 0.4."
+                  onCommit={(n) =>
+                    updateSelectedConfig({ temperature: n === undefined ? undefined : Math.min(2, Math.max(0, n)) })
+                  }
+                />
               </div>
             )}
 
@@ -3583,7 +3828,7 @@ function WorkflowBuilderInner() {
                           const data = (await res.json()) as { documents?: Array<{ id?: unknown; name?: unknown; chunks?: unknown }> }
                           cache.docs = (Array.isArray(data.documents) ? data.documents : []).map((d) => ({
                             id: String(d.id ?? ''),
-                            name: String(d.name ?? 'Untitled'),
+                            name: String(d.name ?? 'Unnamed document'),
                             chunks: typeof d.chunks === 'number' ? d.chunks : 0,
                           })).filter((d) => d.id)
                         })
@@ -3693,17 +3938,18 @@ function WorkflowBuilderInner() {
                     )
                   })()}
                 </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">How many file passages to use</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={typeof selectedConfig.topK === "number" ? selectedConfig.topK : 3}
-                    onChange={(e) => updateSelectedConfig({ topK: Math.min(50, Math.max(1, Math.round(Number(e.target.value) || 3))) })}
-                    className="input w-full text-xs"
-                  />
-                </div>
+                <BuilderNumberField
+                  label="How many file passages to use"
+                  max={50}
+                  value={typeof selectedConfig.topK === "number" ? selectedConfig.topK : undefined}
+                  placeholder="Your Settings choice"
+                  hint="Between 1 and 50. Leave empty to use your Settings choice."
+                  onCommit={(n) =>
+                    updateSelectedConfig({
+                      topK: n === undefined ? undefined : Math.min(50, Math.max(1, Math.round(n))),
+                    })
+                  }
+                />
               </div>
             )}
 
@@ -3770,6 +4016,24 @@ function WorkflowBuilderInner() {
                       className="input w-full text-xs"
                     />
                     <p className="text-[10px] text-muted">Checked against the current text. The flow follows the connection labelled Yes or No. A step with no rule stops the run — set a rule, or use exactly true to always take the Yes way. Typing a rule here clears the structured rule below.</p>
+                    {typeof selectedConfig.expression === "string" &&
+                      selectedConfig.expression.trim() &&
+                      (() => {
+                        const preview = evaluateCondition(
+                          selectedConfig.expression as string,
+                          runInput,
+                        );
+                        return preview.ok ? (
+                          <p className="text-[10px] text-muted">
+                            Rule is valid. Against the current &ldquo;What to run it with&rdquo;
+                            text it takes the {preview.value ? "Yes" : "No"} way.
+                          </p>
+                        ) : (
+                          <p className="text-[10px] text-[var(--danger)]">
+                            This rule cannot run: {preview.error}
+                          </p>
+                        );
+                      })()}
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">Rule, as fields</label>
@@ -3847,16 +4111,16 @@ function WorkflowBuilderInner() {
                 onTestIt={handleRun}
                 onSave={applyInspectorSave}
                 renderSpecialField={(prop, value, onChange) => {
-                  // Lane E (M18): the Ask node's teammate field is a
+                  // Lane E (M18): the Ask another agent step's agent field is a
                   // picker, not a bare id text field. (The Execute
                   // Workflow picker is Lane D's — its field lives in
                   // descriptions/flow.ts, outside this lane's set.)
                   if (selectedRegistryDesc.name === "ask" && prop.name === "to") {
                     return (
-                      <TeammatePickerField
+                      <AgentPickerField
                         prop={prop}
                         value={value ?? prop.default}
-                        teammates={teammates}
+                        agentsToAsk={agentsToAsk}
                         onChange={onChange}
                       />
                     );
@@ -3866,7 +4130,7 @@ function WorkflowBuilderInner() {
                       <WorkflowPickerField
                         prop={prop}
                         value={value ?? prop.default}
-                        workflows={teammates}
+                        workflows={agentsToAsk}
                         onChange={onChange}
                       />
                     );
@@ -3905,7 +4169,7 @@ function WorkflowBuilderInner() {
               </summary>
               <div className="space-y-4 pt-3">
                 <p className="text-[10px] text-muted">
-                  What happens when this step fails. Applies when the flow runs through the automation engine (any registry step in the flow). On a basic flow with only legacy steps these settings have no effect.
+                  What happens when this step fails. Applies when the agent runs through the step engine (any app step in the agent). On a basic agent with only built-in steps these settings have no effect.
                 </p>
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">On error</label>
@@ -3920,28 +4184,26 @@ function WorkflowBuilderInner() {
                   </select>
                   <p className="text-[10px] text-muted">Stop ends the run at this step. Carry on sends the failed step&apos;s error onward instead — down the error connection, or the normal one.</p>
                 </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">Tries</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={typeof selectedConfig.maxTries === "number" ? selectedConfig.maxTries : 1}
-                    onChange={(e) => updateSelectedConfig({ maxTries: Math.max(1, Math.floor(Number(e.target.value) || 1)) })}
-                    className="input w-full text-xs"
-                  />
-                  <p className="text-[10px] text-muted">How many times to try this step before giving up. 1 means try once, no retry.</p>
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">Wait between tries (ms)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={typeof selectedConfig.waitBetweenTries === "number" ? selectedConfig.waitBetweenTries : 0}
-                    onChange={(e) => updateSelectedConfig({ waitBetweenTries: Math.max(0, Math.floor(Number(e.target.value) || 0)) })}
-                    className="input w-full text-xs"
-                  />
-                  <p className="text-[10px] text-muted">Pause in milliseconds between one try and the next. 0 means retry at once.</p>
-                </div>
+                <BuilderNumberField
+                  label="Tries"
+                  value={typeof selectedConfig.maxTries === "number" ? selectedConfig.maxTries : 1}
+                  hint="How many times to try this step before giving up. 1 means try once, no retry."
+                  onCommit={(n) =>
+                    updateSelectedConfig({
+                      maxTries: n === undefined ? 1 : Math.max(1, Math.floor(n)),
+                    })
+                  }
+                />
+                <BuilderNumberField
+                  label="Wait between tries (ms)"
+                  value={typeof selectedConfig.waitBetweenTries === "number" ? selectedConfig.waitBetweenTries : 0}
+                  hint="Pause in milliseconds between one try and the next. 0 means retry at once."
+                  onCommit={(n) =>
+                    updateSelectedConfig({
+                      waitBetweenTries: n === undefined ? 0 : Math.max(0, Math.floor(n)),
+                    })
+                  }
+                />
               </div>
             </details>
 
@@ -3951,7 +4213,11 @@ function WorkflowBuilderInner() {
             Pick a step on the canvas to change its settings.
           </div>
         )}
-            {/* Edge labels for Condition branching */}
+            {/* Edge labels: Yes/No for Choice steps (Condition and If),
+                rule outputs for Switch, and the error path for any
+                step whose On error setting arms it. The Run check
+                refuses labels the executor would not follow, so every
+                label it demands must be settable here. */}
             {selectedEdges.length > 0 && (
               <div className="space-y-4 border-t border-[var(--border)] pt-4">
                 <div className="space-y-1.5">
@@ -3959,33 +4225,136 @@ function WorkflowBuilderInner() {
                   {(() => {
                     const edge = selectedEdges[0];
                     const sourceNode = nodes.find((n) => n.id === edge.source);
-                    const isCondition = sourceNode?.data?.type === "Condition";
-                    if (!isCondition) {
-                      return <p className="text-[10px] text-muted">This connection comes from a {plainKindName(sourceNode?.data?.type) || "step"} — labels only steer Choice steps.</p>;
+                    const sourceKind =
+                      (sourceNode?.data?.nodeType as string | undefined) ??
+                      (sourceNode?.data?.type as string | undefined) ??
+                      "";
+                    const currentLabel = typeof edge.label === "string" ? edge.label : "";
+                    const setLabel = (label: string) =>
+                      setEdges((eds) =>
+                        eds.map((ed) =>
+                          ed.id === edge.id ? { ...ed, label: label || undefined } : ed,
+                        ),
+                      );
+                    const sourceConfig = (sourceNode?.data?.config ?? {}) as Record<
+                      string,
+                      unknown
+                    >;
+                    const errorArmed = sourceConfig.onError === "continueErrorOutput";
+
+                    if (sourceKind === "Condition" || sourceKind === "if" || sourceKind === "If") {
+                      return (
+                        <>
+                          <select
+                            value={currentLabel}
+                            onChange={(e) => setLabel(e.target.value)}
+                            className="select w-full text-xs"
+                          >
+                            <option value="">No label (only way out)</option>
+                            <option value="true">Yes — follow when the rule is true</option>
+                            <option value="false">No — follow when the rule is false</option>
+                            {currentLabel &&
+                              currentLabel !== "true" &&
+                              currentLabel !== "false" && (
+                                <option value={currentLabel}>
+                                  {currentLabel} (saved label — pick Yes or No)
+                                </option>
+                              )}
+                          </select>
+                          <p className="text-[10px] text-muted">The flow follows the connection whose label matches the result.</p>
+                        </>
+                      );
                     }
+
+                    if (sourceKind === "switch" || sourceKind === "Switch") {
+                      const outputs = new Set<string>(["default"]);
+                      for (const key of ["rules", "expressionRules"]) {
+                        const rules = sourceConfig[key];
+                        if (!Array.isArray(rules)) continue;
+                        rules.forEach((rule, index) => {
+                          const output =
+                            rule && typeof rule === "object"
+                              ? (rule as Record<string, unknown>).output
+                              : undefined;
+                          outputs.add(
+                            typeof output === "string" && output
+                              ? output
+                              : `output${index}`,
+                          );
+                        });
+                      }
+                      return (
+                        <>
+                          <select
+                            value={currentLabel}
+                            onChange={(e) => setLabel(e.target.value)}
+                            className="select w-full text-xs"
+                          >
+                            <option value="">No label (pick the rule output)</option>
+                            {[...outputs].map((output) => (
+                              <option key={output} value={output}>
+                                {output === "default"
+                                  ? "default — no rule matched"
+                                  : `${output} — that rule matched`}
+                              </option>
+                            ))}
+                            {errorArmed && (
+                              <option value="error">error — this step failed</option>
+                            )}
+                            {currentLabel &&
+                              !outputs.has(currentLabel) &&
+                              currentLabel !== "error" && (
+                                <option value={currentLabel}>
+                                  {currentLabel} (saved label — no rule produces it)
+                                </option>
+                              )}
+                          </select>
+                          <p className="text-[10px] text-muted">Each connection follows one rule output. The names come from the Switch step&apos;s rules.</p>
+                        </>
+                      );
+                    }
+
+                    if (errorArmed || currentLabel) {
+                      return (
+                        <>
+                          <select
+                            value={currentLabel}
+                            onChange={(e) => setLabel(e.target.value)}
+                            className="select w-full text-xs"
+                          >
+                            <option value="">Normal way out</option>
+                            {errorArmed && (
+                              <option value="error">Error way — follow when this step fails</option>
+                            )}
+                            {currentLabel && currentLabel !== "error" && (
+                              <option value={currentLabel}>
+                                {currentLabel} (saved label — it would never run)
+                              </option>
+                            )}
+                            {currentLabel === "error" && !errorArmed && (
+                              <option value="error">
+                                error (saved label — arm it in the step&apos;s Advanced settings)
+                              </option>
+                            )}
+                          </select>
+                          <p className="text-[10px] text-muted">
+                            {errorArmed
+                              ? "This step is set to carry on down the error path when it fails."
+                              : "Labels only steer Choice steps and error paths."}
+                          </p>
+                        </>
+                      );
+                    }
+
                     return (
-                      <>
-                        <select
-                          value={typeof edge.label === "string" ? edge.label : ""}
-                          onChange={(e) => {
-                            const label = e.target.value || undefined;
-                            setEdges((eds) => eds.map((ed) => (ed.id === edge.id ? { ...ed, label } : ed)));
-                          }}
-                          className="select w-full text-xs"
-                        >
-                          <option value="">No label (don&apos;t use for a choice)</option>
-                          <option value="true">Yes — follow when the rule is true</option>
-                          <option value="false">No — follow when the rule is false</option>
-                        </select>
-                        <p className="text-[10px] text-muted">The flow follows the connection whose label matches the result.</p>
-                      </>
+                      <p className="text-[10px] text-muted">
+                        This connection comes from a {plainKindName(sourceNode?.data?.type) || "step"} — labels only steer Choice steps and error paths.
+                      </p>
                     );
                   })()}
                 </div>
               </div>
             )}
-
-
 
       </div>
     </div>
@@ -4019,7 +4388,7 @@ function WorkflowBuilderInner() {
 
   return (
     <BuilderLayout
-      title="Workflow builder"
+      title="Agent builder"
       subtitle="Add steps, connect them in order, then press Run."
       leftPanel={renderLeftPanel()}
       // Apple-fix (Lane F2, audit M5): the inspector is anchored to the
@@ -4039,7 +4408,7 @@ function WorkflowBuilderInner() {
       onDeploy={handleDeploy}
       sandboxHref={
         agentId
-          ? `/testing-sandbox?agentId=${encodeURIComponent(agentId)}&name=${encodeURIComponent(agentNameFromQuery || "Workflow builder")}`
+          ? `/testing-sandbox?agentId=${encodeURIComponent(agentId)}&name=${encodeURIComponent(agentNameFromQuery || "Your agent")}`
           : "/testing-sandbox"
       }
       autoSaveStatus={autoSaveStatus}
@@ -4163,6 +4532,14 @@ function WorkflowBuilderInner() {
           Not deployed yet — press Deploy to make this version live.
         </p>
       )}
+      {loadError && (
+        <p
+          className="border-b border-[var(--danger)] px-4 py-2 text-[11px] font-semibold leading-relaxed text-[var(--danger)]"
+          role="alert"
+        >
+          {loadError}
+        </p>
+      )}
       <div className="relative min-h-0 flex-1">
         <WorkflowCanvas
           nodes={nodes}
@@ -4170,6 +4547,9 @@ function WorkflowBuilderInner() {
           onNodesChange={setNodes}
           onEdgesChange={setEdges}
           onPaneClick={onPaneClick}
+          onInvalidConnection={(reason) =>
+            setLogs((prev) => [...prev, `Connection not drawn: ${reason}`])
+          }
           isRunning={isRunning}
           isNarrowCanvas={isNarrowCanvas}
           narrowFitWidth={NARROW_FIT_WIDTH}
@@ -4263,7 +4643,7 @@ function WorkflowBuilderInner() {
             type="button"
             onClick={handleUndo}
             disabled={!canUndo}
-            title={canUndo ? "Undo the last change" : "Nothing to undo yet"}
+            title={canUndo ? "Undo the last change (Ctrl+Z)" : "Nothing to undo yet"}
             className="pointer-events-auto flex items-center gap-1.5 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[11px] font-semibold text-muted transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-[var(--border)] disabled:hover:text-muted active:scale-[0.97]"
           >
             <Undo2 className="icon-xs" />
@@ -4275,7 +4655,7 @@ function WorkflowBuilderInner() {
             type="button"
             onClick={handleRedo}
             disabled={!canRedo}
-            title={canRedo ? "Redo the last undone change" : "Nothing to redo yet"}
+            title={canRedo ? "Redo the last undone change (Ctrl+Shift+Z)" : "Nothing to redo yet"}
             className="pointer-events-auto flex items-center gap-1.5 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[11px] font-semibold text-muted transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-[var(--border)] disabled:hover:text-muted active:scale-[0.97]"
           >
             <Redo2 className="icon-xs" />

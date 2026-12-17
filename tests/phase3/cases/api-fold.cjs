@@ -92,10 +92,8 @@ test('fold: guest-only routes answer 401 through the dispatcher', async () => {
     ['DELETE', `http://localhost:3000/api/credentials/${AGENT_ID}`],
     ['GET', 'http://localhost:3000/api/knowledge'],
     ['GET', 'http://localhost:3000/api/memory'],
-    ['GET', 'http://localhost:3000/api/teams'],
     ['GET', 'http://localhost:3000/api/settings/system'],
     ['POST', 'http://localhost:3000/api/execute', {}],
-    ['POST', 'http://localhost:3000/api/orchestrate', {}],
     ['POST', 'http://localhost:3000/api/nodes/http-test', {}],
     ['GET', `http://localhost:3000/api/agents/${AGENT_ID}/webhook-url`],
     ['POST', `http://localhost:3000/api/agents/${AGENT_ID}/test-execute`, {}],
@@ -117,6 +115,9 @@ test('fold: POST /api/contact with no name is a 400 (nothing sent)', async () =>
 test('fold: unknown paths are a JSON 404', async () => {
   for (const url of [
     'http://localhost:3000/api/nope',
+    'http://localhost:3000/api/teams',
+    'http://localhost:3000/api/orchestrate',
+    'http://localhost:3000/api/orchestrate/plan',
     'http://localhost:3000/api',
     'http://localhost:3000/api/auth/unknown',
     'http://localhost:3000/api/rag/unknown',

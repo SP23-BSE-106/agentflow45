@@ -281,9 +281,13 @@ test('grounding-complete: no-graph path — invented citation is flagged grounde
 })
 
 test('grounding-complete: no-graph path — no-documents and no-relevant-chunks still refuse honestly', async () => {
-  // No documents at all: the plain-words refusal, grounded false, and
-  // no citation check (nothing was generated, so nothing is verified).
-  const emptyAgentId = await seedAgent(null)
+  // Documents SELECTED for this agent but the knowledge base is empty:
+  // the plain-words refusal, grounded false, and no citation check
+  // (nothing was generated, so nothing is verified). Selection is the
+  // promise of document answers — an agent with NO selection is a
+  // plain LLM agent and answers without files (connected-agents
+  // contract, merge-round reconciliation; covered in merge-honesty).
+  const emptyAgentId = await seedAgent(null, { documentIds: ['doc-selected-but-missing'] })
   const empty = await runWorkflow({ db: dbFake.__db, userId: USER, agentId: emptyAgentId, input: 'What is the refund window?' })
   assert.strictEqual(empty.ok, true)
   assert.strictEqual(empty.output, NO_DOCUMENTS_MESSAGE)

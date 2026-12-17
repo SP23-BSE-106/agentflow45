@@ -30,10 +30,18 @@ import {
 import '@/lib/nodes/index'
 import { getNodeType } from '@/lib/nodes/registry'
 import { cleanAgentName, nextAvailableAgentName, normalizeAgentName } from '@/lib/agentName'
-import { listCredentials } from '@/lib/credentials/store'
+import { listCredentials, type CredentialListEntry } from '@/lib/credentials/store'
+import {
+  SHARED_GOOGLE_TYPE,
+  missingEntryFor,
+  parseMissingEntry,
+  providerDisplayName,
+  uniqueProviderForType,
+} from '@/lib/credentials/providerMap'
 import { planForUser } from '@/lib/billing/plans'
 import { checkEntitlement } from '@/lib/billing/entitlements'
 import { countAgents } from '@/lib/billing/metering'
+import { claimCapSlot, releaseCapSlot } from '@/lib/billing/capClaims'
 import { type SubscriptionLike } from '@/lib/payments'
 import { TEMPLATE_SEEDS, findSeedTemplate } from './seeds'
 import {
@@ -65,10 +73,83 @@ export function requiredIntegrationsFor(definition: Pick<WorkflowDefinition, 'no
   return found
 }
 
+export type CredentialNeed = { type: string; providerId: string; entry: string }
+
+/**
+ * Per-app credential needs: node type is the provider id for integration
+ * nodes, so two apps sharing a credential type produce two needs. The
+ * `entry` is the missing-list string (`type`, or `type@providerId` for
+ * shared types) the credential prompt understands.
+ */
+export function requiredCredentialNeedsFor(
+  definition: Pick<WorkflowDefinition, 'nodes'>,
+): CredentialNeed[] {
+  const needs: CredentialNeed[] = []
+  for (const node of definition.nodes ?? []) {
+    const providerId = resolveNodeType(node.type)
+    const desc = getNodeType(providerId)
+    for (const cred of desc?.credentials ?? []) {
+      if (cred.required === false) continue
+      const entry = missingEntryFor(cred.name, providerId)
+      if (!needs.some((need) => need.entry === entry)) {
+        needs.push({ type: cred.name, providerId, entry })
+      }
+    }
+  }
+  return needs
+}
+
+/**
+ * Missing entries for a graph, checked PER PROVIDER: an app is covered
+ * only by its own row (or the shared Google row, or a legacy row of a
+ * type unique to it, or a credential explicitly picked on its node).
+ * Another app's row of the same shared type never covers it.
+ */
+export function missingCredentialEntries(
+  owned: CredentialListEntry[],
+  definition: Pick<WorkflowDefinition, 'nodes'>,
+): string[] {
+  const needs = requiredCredentialNeedsFor(definition)
+  const missing: string[] = []
+  for (const need of needs) {
+    const typed = owned.filter((row) => row.type === need.type && !row.detached)
+    let covered =
+      typed.some((row) => row.providerId === need.providerId) ||
+      (need.type === SHARED_GOOGLE_TYPE && typed.length > 0) ||
+      (uniqueProviderForType(need.type) === need.providerId &&
+        typed.some((row) => !row.providerId))
+    if (!covered) {
+      // A credential explicitly picked on the node counts when it is
+      // owned, of the right type, not detached, and not another app's.
+      for (const node of definition.nodes ?? []) {
+        if (resolveNodeType(node.type) !== need.providerId) continue
+        const refs = (node as { config?: Record<string, unknown> }).config?.credentials
+        if (!refs || typeof refs !== 'object') continue
+        const picked = (refs as Record<string, unknown>)[need.type]
+        if (typeof picked !== 'string') continue
+        const row = owned.find((entry) => entry.id === picked)
+        if (
+          row &&
+          row.type === need.type &&
+          !row.detached &&
+          (!row.providerId || row.providerId === need.providerId || need.type === SHARED_GOOGLE_TYPE)
+        ) {
+          covered = true
+          break
+        }
+      }
+    }
+    if (!covered) missing.push(need.entry)
+  }
+  return missing
+}
+
 /** Plain-words label for a credential type, for install warnings. */
-function credentialLabel(type: string): string {
+function credentialLabel(entry: string): string {
+  const { type, providerId } = parseMissingEntry(entry)
   if (type === 'googleOAuth2') return 'a Google account'
   if (type === 'slackBotToken') return 'a Slack bot token'
+  if (providerId) return `a ${providerDisplayName(providerId)} connection`
   return `a ${type} credential`
 }
 
@@ -397,11 +478,13 @@ export async function deleteTemplate(userId: string, id: string): Promise<boolea
   return result.deletedCount === 1
 }
 
-async function missingCredentialTypes(userId: string, required: string[]): Promise<string[]> {
-  if (required.length === 0) return []
+async function missingCredentialTypes(
+  userId: string,
+  definition: Pick<WorkflowDefinition, 'nodes'>,
+): Promise<string[]> {
+  if (requiredCredentialNeedsFor(definition).length === 0) return []
   const owned = await listCredentials(userId)
-  const ownedTypes = new Set(owned.map((c) => c.type))
-  return required.filter((type) => !ownedTypes.has(type))
+  return missingCredentialEntries(owned, definition)
 }
 
 async function recordInstall(template: TemplateRecord): Promise<void> {
@@ -472,7 +555,7 @@ export async function installTemplate(
       (async () => {
         const found = await getTemplate(templateId)
         if (!found) throw new TemplateError(404, 'Template not found.')
-        const needed = await missingCredentialTypes(userId, found.requiredIntegrations)
+        const needed = await missingCredentialTypes(userId, found.definition)
 
         // Merge-6 (Apple fix M10): installing a template creates an agent, so
         // it goes through the same agent-count entitlement as POST /api/agents.
@@ -513,8 +596,30 @@ export async function installTemplate(
     throw err
   }
 
+  // Claim the agent slot atomically right before the insert (Lane B):
+  // parallel installs could each pass the gate above and together
+  // overshoot; the conditional counter claim admits exactly one.
+  {
+    const ownerId = toObjectId(userId)
+    const owner = ownerId
+      ? await db.collection('users').findOne<SubscriptionLike>({ _id: ownerId })
+      : null
+    const plan = planForUser((owner ?? {}) as SubscriptionLike)
+    const claim = await claimCapSlot(db, {
+      userId,
+      kind: 'agent',
+      plan,
+      currentCount: await countAgents(db, userId),
+    })
+    if (!claim.claimed) {
+      throw new TemplateError(403, claim.reason)
+    }
+  }
+
   const now = new Date()
-  const { insertedId } = await db.collection('agents').insertOne({
+  let insertedId
+  try {
+    ;({ insertedId } = await db.collection('agents').insertOne({
     userId,
     name: agentName,
     nameNormalized: normalizeAgentName(agentName),
@@ -532,7 +637,11 @@ export async function installTemplate(
     workflowVersion: 1,
     createdAt: now,
     updatedAt: now,
-  })
+    }))
+  } catch (err) {
+    await releaseCapSlot(db, { userId, kind: 'agent' })
+    throw err
+  }
 
   // The count only moves on a real install (this line runs after the
   // agent row exists — a failed install never counts). The count is

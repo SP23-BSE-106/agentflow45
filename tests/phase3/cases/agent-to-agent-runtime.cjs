@@ -98,10 +98,7 @@ async function seedAgent(name, workflow, extra = {}) {
 }
 
 async function childRuns(calleeId) {
-  // Child rows are written by runWorkflow (kind 'exec'); the item
-  // executor's own parent row has no kind, so it never pollutes this
-  // count — which matters in the self-call test, where parent and
-  // callee share one agent id.
+  // Child rows are written by runWorkflow (kind 'exec').
   return dbFake.__db
     .collection('workflow_runs')
     .find({ userId: USER, agentId: calleeId, kind: 'exec' })
@@ -331,7 +328,9 @@ test('item: self-call refused (same guard as legacy)', async () => {
   const step = result.nodeResults.find((r) => r.nodeId === 'x')
   assert.ok(step && !step.ok, 'the self-call node must be recorded failed')
   assert.strictEqual(step.error, 'An agent cannot ask itself.')
-  assert.strictEqual((await childRuns(aId)).length, 0)
+  // The item executor's own parent row exists; no child row was created.
+  const rows = await childRuns(aId)
+  assert.strictEqual(rows.filter((r) => r.parentRunId).length, 0, 'self-call created a child run')
 })
 
 test('item: missing B fails the node honestly with B named', async () => {

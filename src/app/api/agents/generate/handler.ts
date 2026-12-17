@@ -1,16 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 import { ObjectId } from 'mongodb'
 
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse } from '@/lib/auth/session'
 import { humanizeLlmTestError, parseAgentKey } from '@/lib/byok'
 import { chatCompletion, hasInferenceProvider, PER_PROVIDER_TIMEOUT_MS, type AgentKey } from '@/lib/llm'
 import { LLM_PROVIDERS } from '@/lib/llmProviders'
 import { loadStoredAgentKeys } from '@/lib/storedProviderKey'
 import { getDb } from '@/lib/mongo/mongo'
+import { devFlagEnabled } from '@/lib/env'
 import type { WorkflowGraph } from '@/lib/mongo/workflow'
 import { validateWorkflowGraph } from '@/lib/workflow/condition'
 import { listCredentials } from '@/lib/credentials/store'
-import { requiredIntegrationsFor } from '@/lib/templates/store'
+import { missingCredentialEntries, requiredCredentialNeedsFor } from '@/lib/templates/store'
 import {
   validateGeneratedWorkflow,
   repairGeneratedWorkflow,
@@ -180,7 +183,7 @@ async function verifyDocumentIds(documentIds: string[], userId?: string): Promis
     }
     return { scoped, missing }
   } catch (e) {
-    console.warn('[generate] Could not verify document ids — leaving rag unscoped.', e)
+    logError('[generate] Could not verify document ids — leaving rag unscoped.', e)
     return { scoped: [], missing: [...new Set(documentIds)] }
   }
 }
@@ -272,15 +275,17 @@ async function missingCredentialsFor(
   userId: string | undefined,
   workflow: Pick<WorkflowGraph, 'nodes'> | null | undefined,
 ): Promise<string[]> {
-  const required = requiredIntegrationsFor({ nodes: workflow?.nodes ?? [] })
+  // Per-provider check: another app's row of the same shared type does
+  // not cover this app. Entries are `type` or `type@providerId`.
+  const definition = { nodes: workflow?.nodes ?? [] }
+  const required = requiredCredentialNeedsFor(definition).map((need) => need.entry)
   if (required.length === 0) return []
   if (!userId) return required
   try {
     const owned = await listCredentials(userId)
-    const ownedTypes = new Set(owned.map((c) => c.type))
-    return required.filter((type) => !ownedTypes.has(type))
+    return missingCredentialEntries(owned, definition)
   } catch (e) {
-    console.warn('[generate] Could not list credentials — reporting all required types as missing.', e)
+    logError('[generate] Could not list credentials — reporting all required types as missing.', e)
     return required
   }
 }
@@ -288,7 +293,9 @@ async function missingCredentialsFor(
 // ─── Autopilot actions (AF-008/AF-009) ────────────────────────────────────
 // plan / edit / debug / optimize are pure, local operations on a
 // caller-supplied definition: no model call, no database, nothing
-// persisted, so they need no key and no rate limit. They branch in
+// persisted, so they need no key (but they DO get a rate limit and
+// input caps — Lane D: pure CPU on unbounded input is still abuse).
+// They branch in
 // POST before the generate flow (which needs a prompt, a key and a
 // rate limit). Every branch answers `{ ok: true, … }` or
 // `{ ok: false, error }` in plain words — never a stack trace, never
@@ -308,14 +315,14 @@ function isDefinition(value: unknown): value is WorkflowDefinition {
 function invalidDefinitionResponse(value: unknown): Response | null {
   if (!isDefinition(value)) {
     return NextResponse.json(
-      { ok: false, error: 'Give me the workflow to change — a definition with nodes and edges.' },
+      { ok: false, error: 'Give me the agent to change — a definition with nodes and edges.' },
       { status: 400 },
     )
   }
   const checked = validateWorkflow(value)
   if (!checked.ok) {
     return NextResponse.json(
-      { ok: false, error: `That workflow is not valid, so it cannot be changed: ${checked.errors.join(' ')}` },
+      { ok: false, error: `That agent is not valid, so it cannot be changed: ${checked.errors.join(' ')}` },
       { status: 400 },
     )
   }
@@ -324,6 +331,15 @@ function invalidDefinitionResponse(value: unknown): Response | null {
 
 async function handleAutopilotAction(body: Record<string, unknown>, userId?: string): Promise<Response> {
   const action = body.action as string
+  // Lane D caps: definition/trace/prompt/instruction were unbounded.
+  if (
+    (typeof body.prompt === 'string' && body.prompt.length > MAX_PROMPT_CHARS) ||
+    (typeof body.instruction === 'string' && body.instruction.length > MAX_PROMPT_CHARS) ||
+    (body.definition !== undefined && JSON.stringify(body.definition)?.length > 1_000_000) ||
+    (Array.isArray(body.trace) && body.trace.length > 500)
+  ) {
+    return NextResponse.json({ ok: false, error: 'That input is too large.' }, { status: 413 })
+  }
 
   if (action === 'plan') {
     const prompt = typeof body.prompt === 'string' ? body.prompt : ''
@@ -332,7 +348,7 @@ async function handleAutopilotAction(body: Record<string, unknown>, userId?: str
     }
     const result = generateWorkflowFromPrompt(prompt)
     if (!result.ok) {
-      return NextResponse.json({ ok: false, error: result.error, plan: result.plan })
+      return NextResponse.json({ ok: false, error: result.error, plan: result.plan }, { status: 422 })
     }
     return NextResponse.json({
       ok: true,
@@ -350,11 +366,14 @@ async function handleAutopilotAction(body: Record<string, unknown>, userId?: str
     const instruction = typeof body.instruction === 'string' ? body.instruction : ''
     const parsed = parseEditIntent(instruction, definition)
     if ('error' in parsed) {
-      return NextResponse.json({
-        ok: false,
-        error: parsed.error,
-        ...(parsed.missing ? { missing: parsed.missing } : {}),
-      })
+      return NextResponse.json(
+        {
+          ok: false,
+          error: parsed.error,
+          ...(parsed.missing ? { missing: parsed.missing } : {}),
+        },
+        { status: 422 },
+      )
     }
     const patch = parsed.patch
     // Ask-first by default: a proposal is returned, nothing is
@@ -374,7 +393,7 @@ async function handleAutopilotAction(body: Record<string, unknown>, userId?: str
     }
     const applied = applyPatch(definition, patch)
     if (!applied.ok) {
-      return NextResponse.json({ ok: false, error: applied.error, patch })
+      return NextResponse.json({ ok: false, error: applied.error, patch }, { status: 422 })
     }
     return NextResponse.json({
       ok: true,
@@ -398,14 +417,14 @@ async function handleAutopilotAction(body: Record<string, unknown>, userId?: str
     const definition = isDefinition(body.definition) ? (body.definition as WorkflowDefinition) : undefined
     const analysis: DebuggerAnalysis = analyseFailure(trace, definition)
     if (!analysis.ok) {
-      return NextResponse.json({ ok: false, error: analysis.error })
+      return NextResponse.json({ ok: false, error: analysis.error }, { status: 422 })
     }
     if (body.applyFix !== true) {
       return NextResponse.json({ ok: true, analysis, applied: false })
     }
     if (!definition) {
       return NextResponse.json(
-        { ok: false, error: 'To apply the fix, give me the workflow it belongs to.' },
+        { ok: false, error: 'To apply the fix, give me the agent it belongs to.' },
         { status: 400 },
       )
     }
@@ -446,8 +465,9 @@ export async function POST(request: NextRequest) {
     try {
       userId = (await verifyJwtSession(token)).sub
       signedIn = true
-    } catch {
-      return NextResponse.json(
+    } catch (error) {
+      // DB/config fault is a plain 503, not "log in again" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json(
         { error: 'Session expired or revoked — log in again.' },
         { status: 401 },
       )
@@ -456,11 +476,26 @@ export async function POST(request: NextRequest) {
 
   // ── Parse body ───────────────────────────────────────────────────────────
   const body = await request.json().catch(() => null)
-  const prompt: string = body?.prompt ?? ''
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json({ error: 'Request body must be a JSON object.' }, { status: 400 })
+  }
+  if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+    return NextResponse.json({ error: 'prompt must be text.' }, { status: 400 })
+  }
+  const prompt: string = body.prompt ?? ''
 
-  // Autopilot actions (AF-008/AF-009) branch before the generate
-  // flow: they need no prompt, no key and no rate limit.
-  if (body && typeof body.action === 'string' && AUTOPILOT_ACTIONS.has(body.action)) {
+  // Autopilot actions (AF-008/AF-009) branch before the generate flow.
+  if (typeof body.action === 'string' && AUTOPILOT_ACTIONS.has(body.action)) {
+    const rl = await rateLimit(`generate:autopilot:${getClientIp(request)}`, {
+      windowMs: 60_000,
+      max: 60,
+    })
+    if (!rl.ok) {
+      return NextResponse.json(
+        { ok: false, error: 'Too many requests', retryAfterMs: rl.retryAfterMs },
+        { status: 429 },
+      )
+    }
     return handleAutopilotAction(body, userId)
   }
 
@@ -530,12 +565,34 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // Lane D: signed-in generation had NO limit (env-key spend). 30/min
+  // per user is far above human use and bounds a runaway client.
+  if (signedIn && userId) {
+    const rl = await rateLimit(`generate:user:${userId}`, { windowMs: 60_000, max: 30 })
+    if (!rl.ok) {
+      return NextResponse.json(
+        { error: 'Too many generations. Please try again in a minute.', retryAfterMs: rl.retryAfterMs },
+        { status: 429 },
+      )
+    }
+  }
+
   // ── Document scoping (R2.2 / R5.1) ─────────────────────────────────────
   // Optional `documentIds` in the body: verified against the requesting
   // user's knowledge base before anything is generated, so a rag node is
   // only ever scoped to a document that exists for this user.
-  const documentIds: string[] = Array.isArray(body?.documentIds)
-    ? body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+  if (
+    body.documentIds !== undefined &&
+    (!Array.isArray(body.documentIds) ||
+      body.documentIds.length > 100 ||
+      body.documentIds.some(
+        (id: unknown) => typeof id !== 'string' || !id.trim() || id.length > 128,
+      ))
+  ) {
+    return NextResponse.json({ error: 'documentIds must be a list of document ids.' }, { status: 400 })
+  }
+  const documentIds: string[] = Array.isArray(body.documentIds)
+    ? [...new Set(body.documentIds as string[])]
     : []
   const docScope = await verifyDocumentIds(documentIds, signedIn ? userId : undefined)
   const scopedDocumentId = docScope.scoped[0]
@@ -547,9 +604,12 @@ export async function POST(request: NextRequest) {
       ? `Document ids not found for this account and left unlinked: ${docScope.missing.join(', ')}.`
       : ''
 
+  // Production guard (merge round): mock generation is a dev/test
+  // bypass — in a production build the flags are ignored, so real
+  // users never get a canned template workflow.
   const useMock =
-    process.env.NEXT_PUBLIC_MOCK_LLM === 'true' ||
-    process.env.MOCK_LLM === 'true'
+    devFlagEnabled('NEXT_PUBLIC_MOCK_LLM', 'true') ||
+    devFlagEnabled('MOCK_LLM', 'true')
 
   // ── Dev mock path ────────────────────────────────────────────────────────
   if (useMock) {
@@ -702,7 +762,7 @@ export async function POST(request: NextRequest) {
             return humanizeLlmTestError(`${f.provider}: ${f.message}`, f.provider, seconds)
           })
           .join('; ') || 'All endpoints unavailable'
-      console.warn('[generate] All inference endpoints failed — using fallback workflow.', reason)
+      logError('[generate] All inference endpoints failed — using fallback workflow.', reason)
       return { error: reason }
     }
 
@@ -727,7 +787,7 @@ export async function POST(request: NextRequest) {
     }
     if (!extraction.ok) {
       if (extraction.reason === 'truncated') truncatedSeen = true
-      console.warn('[generate] Design JSON did not parse — using fallback workflow.', extraction.reason)
+      logError('[generate] Design JSON did not parse — using fallback workflow.', extraction.reason)
       return { error: 'invalid response payload' }
     }
     const parsed: unknown = extraction.value
@@ -739,18 +799,18 @@ export async function POST(request: NextRequest) {
     try {
       validated = validateMakerDesign(parsed)
     } catch (e) {
-      console.warn('[generate] Design validation threw — using fallback workflow.', e)
+      logError('[generate] Design validation threw — using fallback workflow.', e)
       return { error: `invalid agent design: ${e instanceof Error && e.message ? e.message : 'design validation failed'}` }
     }
     if (!validated.ok) {
-      console.warn('[generate] Agent design failed validation — using fallback workflow.', validated.errors)
+      logError('[generate] Agent design failed validation — using fallback workflow.', validated.errors.join('; '))
       return { error: `invalid agent design: ${validated.errors.join('; ') || 'design validation failed'}` }
     }
     let design: MakerDesign
     try {
       design = scrubDesign(validated.design)
     } catch (e) {
-      console.warn('[generate] Design scrub threw — using fallback workflow.', e)
+      logError('[generate] Design scrub threw — using fallback workflow.', e)
       return { error: `invalid agent design: ${e instanceof Error && e.message ? e.message : 'design validation failed'}` }
     }
     // Per-field repair (M4): a bad/missing identity field is repaired
@@ -760,7 +820,7 @@ export async function POST(request: NextRequest) {
 
     const expanded = expandCompactWorkflow(design.workflow)
     if ('error' in expanded) {
-      console.warn('[generate] AI workflow failed expansion — using fallback workflow.', expanded.error)
+      logError('[generate] AI workflow failed expansion — using fallback workflow.', expanded.error)
       return { error: expanded.error }
     }
     const workflow = expanded.workflow
@@ -784,7 +844,7 @@ export async function POST(request: NextRequest) {
     const repaired = repairGeneratedWorkflow(workflow, prompt, docScope.scoped)
     const graphError = validateGeneratedWorkflow(repaired.workflow, prompt, docScope.scoped)
     if (graphError) {
-      console.warn('[generate] AI workflow failed validation — using fallback workflow.', graphError)
+      logError('[generate] AI workflow failed validation — using fallback workflow.', graphError)
       return { error: graphError }
     }
 
@@ -801,7 +861,7 @@ export async function POST(request: NextRequest) {
       const rows = await db.collection('agents').find({ userId: String(userId) }).project({ name: 1 }).toArray()
       ownAgents = rows.map((row) => ({ id: String(row._id), name: typeof row.name === 'string' ? row.name : String(row._id) }))
     } catch (e) {
-      console.warn('[generate] Could not load own agents — ask steps will be left out.', e)
+      logError('[generate] Could not load own agents — ask steps will be left out.', e)
     }
   }
 
@@ -858,7 +918,7 @@ export async function POST(request: NextRequest) {
   // the final pruned workflow actually returned.
   const graphError = validateWorkflowGraph(prunedWorkflow)
   if (graphError) {
-    console.warn('[generate] AI workflow failed validation — using fallback workflow.', graphError)
+    logError('[generate] AI workflow failed validation — using fallback workflow.', graphError)
     return fallbackWorkflowResponse(prompt, graphError, scopedDocumentId, docScope.missing, documentsField, userId)
   }
   const warningParts: string[] = []
@@ -868,7 +928,7 @@ export async function POST(request: NextRequest) {
   }
   if (fidelityHasMismatch(fidelity)) {
     warningParts.push(
-      `The generated workflow does not match every requested step. ${fidelityGapText(fidelity)}`,
+      `The generated agent does not match every requested step. ${fidelityGapText(fidelity)}`,
     )
   }
   if (stripped.length > 0) {

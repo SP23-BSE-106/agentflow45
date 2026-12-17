@@ -44,16 +44,33 @@ function normalizeResumeKind(value: unknown): 'time' | 'webhook' | 'form' {
 export const executeWaitNode: NodeExecutor = async ({ config }) => {
   const resumeKind = normalizeResumeKind(config.resumeKind ?? config.resume)
   let resumeAt: Date
+  const MAX_WAIT_MS = 366 * 86_400_000
   if (typeof config.resumeAt === 'string' && config.resumeAt.trim()) {
     resumeAt = new Date(config.resumeAt)
     if (Number.isNaN(resumeAt.getTime())) {
       throw new Error('Wait node: config.resumeAt is not a valid date.')
     }
-  } else {
+    if (resumeAt.getTime() - Date.now() > MAX_WAIT_MS) {
+      throw new Error('Wait node: resumeAt is more than a year away — that run would never resume.')
+    }
+  } else if (config.amount !== undefined || config.unit !== undefined) {
+    // A configured amount/unit must mean what it says: a typo'd unit or
+    // a non-positive amount used to silently become 60 seconds.
     const amount = Number(config.amount)
     const unit = typeof config.unit === 'string' ? config.unit.toLowerCase() : 'seconds'
-    const ms = (Number.isFinite(amount) && amount > 0 ? amount : 60) * (UNIT_MS[unit] ?? 1000)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Wait node: amount must be a positive number.')
+    }
+    if (!(unit in UNIT_MS)) {
+      throw new Error(`Wait node: unknown unit "${unit}" (use seconds, minutes, hours or days).`)
+    }
+    const ms = amount * UNIT_MS[unit]
+    if (ms > MAX_WAIT_MS) {
+      throw new Error('Wait node: that wait is more than a year — the run would never resume.')
+    }
     resumeAt = new Date(Date.now() + ms)
+  } else {
+    resumeAt = new Date(Date.now() + 60_000)
   }
   return { items: [], wait: { resumeAt, resumeKind } }
 }

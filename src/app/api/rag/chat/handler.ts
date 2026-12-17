@@ -1,23 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server'
 import type { Db } from 'mongodb'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { getDb } from '@/lib/mongo/mongo'
 import { normalizeRunSteps, type RunStep } from '@/app/api/agents/runs/handler'
 import { generateEmbedding, getEmbeddingModelState, warmUpEmbeddingModel, embeddingModelNotReadyBody, EMBEDDING_MODEL_RETRY_AFTER_SECONDS } from '@/lib/rag/embeddings'
 import { searchChunks } from '@/lib/rag/vectorStore'
 import {
+  extractCitedNames,
   filterGroundedHits,
+  hasUsableTopK,
   NO_DOCUMENTS_MESSAGE,
   NO_RELEVANT_DOCUMENTS_MESSAGE,
-  parseTopK,
+  PARTIAL_EVIDENCE_RULE,
+  resolveTopK,
   SIMILARITY_THRESHOLD,
+  trimToContextBudget,
 } from '@/lib/rag/grounding'
+import { enrichSources } from '@/lib/rag/sources'
 import { isSmallTalk, SMALL_TALK_SYSTEM_PROMPT } from '@/lib/rag/smallTalk'
 import { chatCompletion } from '@/lib/llm'
 import { MAX_QUESTION_CHARS, isTooLong, lengthError } from '@/lib/inputLimits'
-import { errorResponse } from '@/lib/api/errors'
+import { errorResponse, logError } from '@/lib/api/errors'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 
 /**
  * POST /api/rag/chat
@@ -171,23 +176,46 @@ export async function POST(req: NextRequest) {
     let payload
     try {
       payload = await verifyJwtSession(token)
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
     const userId = payload.sub
 
-    const body = await req.json().catch(() => ({}))
+    const body = await req.json().catch(() => null)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ error: 'Request body must be a JSON object.' }, { status: 400 })
+    }
     const { question } = body
-    const topK = parseTopK(body.topK, 3)
+    // Explicit topK wins; absent/junk falls back to the saved workspace
+    // default (resolved below once the DB is open), then 3 — the same
+    // precedence /api/execute uses, so the Settings choice applies here
+    // instead of being silently overridden by a hardcoded 3.
+    const requestedTopK = body.topK
     // File scoping (2026-12-16): when the caller names a document scope
     // (an agent's selected files, or [] after detaching files from a
     // test), retrieval is limited to exactly those documents. Absent
     // scope keeps this endpoint's whole-library "Your files" behaviour.
-    const documentScope: string[] | undefined = Array.isArray(body.documentIds)
-      ? body.documentIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
-      : undefined
+    // Lane D: a present-but-wrong-typed scope used to become undefined =
+    // whole-library retrieval (scope silently WIDENED). Present means
+    // strict: an array of valid ids, or a 400. [] stays "no files".
+    if (
+      body.documentIds !== undefined &&
+      (!Array.isArray(body.documentIds) ||
+        body.documentIds.length > 100 ||
+        body.documentIds.some(
+          (id: unknown) => typeof id !== 'string' || !id.trim() || id.length > 128,
+        ))
+    ) {
+      return NextResponse.json(
+        { error: 'documentIds must be a list of document ids.' },
+        { status: 400 },
+      )
+    }
+    const documentScope: string[] | undefined =
+      body.documentIds === undefined ? undefined : [...new Set(body.documentIds as string[])]
 
-    if (!question || !question.trim()) {
+    if (typeof question !== 'string' || !question.trim()) {
       return NextResponse.json({ error: 'Question is required' }, { status: 400 })
     }
     if (isTooLong(question, MAX_QUESTION_CHARS)) {
@@ -207,7 +235,14 @@ export async function POST(req: NextRequest) {
     // LOCAL_OWNER_ID.)
     if (isSmallTalk(question)) {
       const completion = await chatCompletion({ system: SMALL_TALK_SYSTEM_PROMPT, prompt: question })
-      const answer = completion.ok ? completion.text : 'Hello! How can I help you today?'
+      if (!completion.ok) {
+        // Lane D: never fabricate a greeting as if the model answered.
+        return NextResponse.json(
+          { error: 'No AI service could answer just now. Try again in a moment.' },
+          { status: 502 },
+        )
+      }
+      const answer = completion.text
       return NextResponse.json({
         question,
         answer,
@@ -220,6 +255,10 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb()
+    const workspaceSettings = hasUsableTopK(requestedTopK)
+      ? null
+      : await db.collection('workspace_settings').findOne({ userId })
+    const topK = resolveTopK(requestedTopK, workspaceSettings?.defaults?.topK)
 
     // ── Run-summary intent (contract S3) ───────────────────────────────
     // Only a run-summary question loads run context, and only runs that
@@ -237,7 +276,11 @@ export async function POST(req: NextRequest) {
     if (chunkCount === 0 && !runContext.text) {
       return NextResponse.json({
         question,
-        answer: RAG_IRRELEVANT_MESSAGE,
+        // A named scope with no chunks means the selected files were
+        // deleted or detached — not that the library is empty. Say which.
+        answer: documentScope
+          ? 'The files selected for this chat are no longer available — they may have been deleted from Your Files. Re-select files that still exist, then ask again. I will not guess from general knowledge.'
+          : RAG_IRRELEVANT_MESSAGE,
         grounded: false,
         model: null,
         provider: null,
@@ -265,7 +308,7 @@ export async function POST(req: NextRequest) {
 
     // ── Step 1: RAG Retrieval ──────────────────────────────────────────
     let ragContext = ''
-    let ragSources: { text: string; similarity: number; documentId: string }[] = []
+    let ragSources: { text: string; similarity: number; documentId: string; documentName: string | null; chunkIndex: number }[] = []
     let engine: string = 'exact-cosine'
     let retrievedCount = 0
 
@@ -293,32 +336,43 @@ export async function POST(req: NextRequest) {
           })
         }
       } else {
-        console.log(`[rag/chat] User ${userId} retrieved ${grounded.length} grounded chunk(s) via ${engine}`)
 
-        ragSources = grounded.map((hit) => ({
+        // Label every passage with its real document name (never
+        // invented — enrichSources yields null for unknown rows) so
+        // the model can cite by source and the reader can check it.
+        // Budget-trim whole lowest-ranked chunks; ragSources is the
+        // trimmed list, so returned sources are exactly the chunks
+        // put in the prompt.
+        const enriched = await enrichSources(grounded, userId)
+        const labelled = grounded.map((hit, i) => ({
           text: hit.text,
           documentId: hit.documentId,
           similarity: hit.similarity,
+          documentName: enriched[i]?.documentName ?? null,
+          chunkIndex: hit.chunkIndex,
         }))
+        ragSources = trimToContextBudget(labelled)
         ragContext = ragSources
-          .map((s, i) => `[Document Chunk ${i + 1}]:\n${s.text}`)
+          .map(
+            (s, i) =>
+              `[Passage ${i + 1} — Source: ${s.documentName ?? 'Untitled document'}, chunk ${s.chunkIndex + 1}]:\n${s.text}`,
+          )
           .join('\n\n')
       }
     } catch (ragError) {
       // A retrieval failure is a 502 — unless the run record can answer
       // on its own, in which case the run context carries the answer.
       if (!runContext.text) {
-        const message = ragError instanceof Error ? ragError.message : String(ragError)
-        console.warn('[rag/chat] RAG retrieval failed:', ragError)
+        logError('[rag/chat] RAG retrieval failed:', ragError)
         return NextResponse.json(
           {
-            error: `Retrieval failed: ${message}`,
-            debugInfo: { userId, chunksFound: 0, groundedFound: 0, similarityThreshold: SIMILARITY_THRESHOLD, embeddingError: message, runsUsed: 0, stepsUsed: 0 },
+            error: 'Retrieval failed. Try again in a moment.',
+            debugInfo: { userId, chunksFound: 0, groundedFound: 0, similarityThreshold: SIMILARITY_THRESHOLD, embeddingError: null, runsUsed: 0, stepsUsed: 0 },
           },
           { status: 502 },
         )
       }
-      console.warn('[rag/chat] RAG retrieval failed, answering from run context:', ragError)
+      logError('[rag/chat] RAG retrieval failed, answering from run context:', ragError)
     }
     }
 
@@ -328,7 +382,7 @@ export async function POST(req: NextRequest) {
     const runBlock = runContext.text
       ? `\n\n--- WORKFLOW RUN CONTEXT ---\n${runContext.text}\n--- END WORKFLOW RUN CONTEXT ---`
       : ''
-    const systemPrompt = `You are a helpful AI assistant. Answer the user's question using ONLY the following retrieved knowledge base documents as context. If the answer is not found in the context, say so clearly. ${RAG_IRRELEVANT_RULE} Be concise but natural, human-friendly, and conversational.${runBlock ? '\nIf the user asks about a workflow run or what its steps did, answer from the WORKFLOW RUN CONTEXT below instead: name what each step did, how long it took, and why a failed step failed. Never claim there is no information about a run when the WORKFLOW RUN CONTEXT lists its steps.' : ''}
+    const systemPrompt = `You are a helpful AI assistant. Answer the user's question using ONLY the following retrieved knowledge base documents as context. If the answer is not found in the context, say so clearly. ${PARTIAL_EVIDENCE_RULE} When you use a passage, cite it as Source: <document name> using only the names in the passage labels — never cite a document that is not labelled there. ${RAG_IRRELEVANT_RULE} Be concise but natural, human-friendly, and conversational.${runBlock ? '\nIf the user asks about a workflow run or what its steps did, answer from the WORKFLOW RUN CONTEXT below instead: name what each step did, how long it took, and why a failed step failed. Never claim there is no information about a run when the WORKFLOW RUN CONTEXT lists its steps.' : ''}
 
 --- KNOWLEDGE BASE CONTEXT ---
 ${ragContext || '(no knowledge base passages were retrieved for this question)'}
@@ -345,24 +399,37 @@ ${ragContext || '(no knowledge base passages were retrieved for this question)'}
       : `[LLM unavailable — showing matched content]\n\n${fallbackContext}`
 
     if (!completion.ok) {
-      console.warn('[rag/chat] no inference provider accepted the request', completion.failures)
+      logError('[rag/chat] no inference provider accepted the request', JSON.stringify(completion.failures))
     }
+
+    // Citation truthfulness: a `Source: <name>` the retrieval never
+    // returned is an invented citation — flag it and do not present
+    // the answer as grounded (same rule as the workflow answer node).
+    const cited = extractCitedNames(answer)
+    const realNames = new Set(
+      ragSources.map((s) => s.documentName?.toLowerCase()).filter(Boolean),
+    )
+    const invented = cited.filter((name) => !realNames.has(name.toLowerCase()))
+    const citationCheck = { cited, invented }
 
     return NextResponse.json({
       question,
       answer,
-      grounded: true,
+      grounded: completion.ok && invented.length === 0 && (ragSources.length > 0 || Boolean(runContext.text)),
+      citationCheck,
       model: completion.model,
       provider: completion.provider,
       sources: ragSources.map((s) => ({
         text: s.text.slice(0, 200) + (s.text.length > 200 ? '...' : ''),
         similarity: s.similarity,
         documentId: s.documentId,
+        documentName: s.documentName,
+        chunkIndex: s.chunkIndex,
       })),
       debugInfo: { userId, chunksFound: retrievedCount, groundedFound: ragSources.length, similarityThreshold: SIMILARITY_THRESHOLD, engine, embeddingError: null, runsUsed: runContext.runsUsed, stepsUsed: runContext.stepsUsed },
     })
   } catch (error: unknown) {
-    console.error('RAG Chat Error:', error)
+    logError('RAG Chat Error:', error)
     // Never echo the raw error: it can name server config or provider
     // internals. errorResponse maps a down database to 503, the rest to a
     // generic 500.

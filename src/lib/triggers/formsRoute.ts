@@ -20,6 +20,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
@@ -33,6 +34,7 @@ import {
   runFormSubmission,
 } from '@/lib/triggers/forms'
 import type { Agent } from '@/lib/mongo/agent'
+import { deploymentAnswerText } from '@/lib/workflow/sourceVisibility'
 
 function escapeHtml(text: string): string {
   return text
@@ -46,7 +48,7 @@ function escapeHtml(text: string): string {
 function resultPage(workflowId: string, ok: boolean, output: string, error?: string): Response {
   const title = ok ? 'Thanks — your form was submitted' : 'Something went wrong'
   const body = ok
-    ? `<p>Your workflow ran and returned:</p><pre>${escapeHtml(output)}</pre>`
+    ? `<p>Your agent ran and returned:</p><pre>${escapeHtml(output)}</pre>`
     : `<p>${escapeHtml(error || 'The workflow could not run.')}</p>`
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font-family:system-ui,sans-serif;max-width:640px;margin:3rem auto;padding:0 1rem;line-height:1.5}pre{white-space:pre-wrap;background:rgba(0,0,0,0.04);padding:1rem;border-radius:8px}</style></head><body><h1>${escapeHtml(title)}</h1>${body}<p><a href="/form/${escapeHtml(workflowId)}">Submit another response</a></p></body></html>`
   return new NextResponse(html, { status: ok ? 200 : 500, headers: { 'content-type': 'text/html; charset=utf-8' } })
@@ -116,7 +118,15 @@ export async function formsPost(
     if (!form) return NextResponse.json({ error: 'Could not read the submitted form' }, { status: 400 })
     values = {}
     for (const [key, value] of form.entries()) {
-      values[key] = typeof value === 'string' ? value : value.name
+      if (typeof value !== 'string') {
+        // A file's bytes cannot ride into the workflow; submitting
+        // just its name would pretend the file was received.
+        return NextResponse.json(
+          { error: 'File uploads are not supported by this form yet. Remove the file and try again.' },
+          { status: 400 },
+        )
+      }
+      values[key] = value
     }
   } else {
     const text = await request.text().catch(() => '')
@@ -171,24 +181,30 @@ export async function formsPost(
   try {
     result = await runFormSubmission(db, workflowId, values)
   } catch (error) {
-    const status = (error as { status?: number }).status ?? 500
-    // 4xx failures are deliberate, safe messages (e.g. form not found);
-    // 5xx failures are infra detail — generic client-side, logged here.
-    if (status < 500) {
+    // Only a deliberate 4xx refusal echoes its plain message (e.g.
+    // form not found). Anything else — 5xx infra detail, or a thrown
+    // status outside 400-499 such as 200 — is a generic 500, never a
+    // 200-with-error (merge round; orchestrate pattern).
+    const status = (error as { status?: unknown }).status
+    if (typeof status === 'number' && status >= 400 && status < 500) {
       const message = error instanceof Error ? error.message : 'Form submission failed'
       if (wantsHtml) return resultPage(workflowId, false, '', message)
       return NextResponse.json({ error: message }, { status })
     }
-    console.error('[forms] submission failed:', error)
+    logError('[forms] submission failed:', error)
     const generic = 'Form submission failed. Please try again.'
     if (wantsHtml) return resultPage(workflowId, false, '', generic)
-    return NextResponse.json({ error: generic }, { status })
+    return NextResponse.json({ error: generic }, { status: 500 })
   }
 
-  if (wantsHtml) return resultPage(workflowId, result.ok, result.output, result.error)
+  // Sources by mode: a form submitter is an end user — the answer
+  // (HTML page or JSON) carries no Source: markers, document names
+  // or source fields. The owner's run record keeps them.
+  const cleanOutput = deploymentAnswerText(result.output, result.sources)
+  if (wantsHtml) return resultPage(workflowId, result.ok, cleanOutput, result.error)
   if (!result.ok) {
     return NextResponse.json(
-      { executed: false, agentId: result.agentId, output: result.output, error: result.error || 'Workflow run failed' },
+      { executed: false, agentId: result.agentId, output: cleanOutput, error: result.error || 'Workflow run failed' },
       { status: 500 },
     )
   }
@@ -196,10 +212,9 @@ export async function formsPost(
     executed: true,
     agentId: result.agentId,
     agentName: result.agentName,
-    output: result.output,
+    output: cleanOutput,
     model: result.model,
     provider: result.provider,
     deployed: result.deployed,
-    grounded: result.grounded,
   })
 }

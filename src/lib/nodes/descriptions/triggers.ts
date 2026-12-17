@@ -108,13 +108,13 @@ export const formTriggerDescription: NodeDescription = {
 
 export const executeWorkflowTriggerDescription: NodeDescription = {
   name: 'executeWorkflowTrigger',
-  displayName: 'Execute Workflow Trigger',
+  displayName: 'Asked by another agent',
   group: ['trigger'],
   version: 1,
   inputs: [],
   outputs: ['main'],
   properties: [],
-  defaults: { name: 'Execute Workflow Trigger' },
+  defaults: { name: 'Asked by another agent' },
   icon: 'call-flow',
-  description: 'The starting point of a helper flow that is only ever started by another flow. The calling flow runs it with its Execute Workflow step, which picks this flow from a list — nothing to paste or type. Whatever the calling flow sends arrives here first, and this flow’s answer goes back to the caller.',
+  description: 'The starting point of an agent that is only ever asked by another agent. The asking agent picks this agent in its Ask another agent step — nothing to paste or type. The question it was asked arrives here first, and this agent’s answer goes back to the asker.',
 };

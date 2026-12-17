@@ -58,6 +58,11 @@ export async function resolveRunAgentKeys(
   if (userId === 'guest') {
     return callerKey?.key ? [callerKey] : []
   }
+  // Round 10: helper turns (team / supervisor / critic / node agent)
+  // resolve the same candidate list as a standalone run — the agent's
+  // own key first, then the owner's other saved Settings keys — so a
+  // dead first key fails over (named in warnings) instead of killing
+  // the combined run while the agent works standalone.
   try {
     return await resolveKeys(db, userId, agent, callerKey)
   } catch (error) {
@@ -119,14 +124,27 @@ export function pickTeammate(agents: Agent[], ref: string): Agent | null {
     const byId = agents.find((agent) => String(agent._id) === trimmed)
     if (byId) return byId
   }
-  if (isAgentRole(trimmed)) {
-    const byRole = agents.find((agent) => agent.role === trimmed)
-    if (byRole) return byRole
+  // Ambiguity is an honest error listing the candidates — never an
+  // arbitrary first match when two agents share a role or a name.
+  const ambiguous = (matches: Agent[], kind: string): Agent => {
+    throw new Error(
+      `Teammate "${trimmed}" is ambiguous: ${matches.length} of your agents match that ${kind} (${matches
+        .map((a) => `${a.name} [${String(a._id)}]`)
+        .join(', ')}). Name the teammate by agent id instead.`,
+    )
   }
-  const byName = agents.find((agent) => agent.name === trimmed)
-  if (byName) return byName
+  if (isAgentRole(trimmed)) {
+    const byRole = agents.filter((agent) => agent.role === trimmed)
+    if (byRole.length > 1) return ambiguous(byRole, 'role')
+    if (byRole.length === 1) return byRole[0]
+  }
+  const byName = agents.filter((agent) => agent.name === trimmed)
+  if (byName.length > 1) return ambiguous(byName, 'name')
+  if (byName.length === 1) return byName[0]
   const lower = trimmed.toLowerCase()
-  return agents.find((agent) => agent.name.toLowerCase() === lower) ?? null
+  const byLower = agents.filter((agent) => agent.name.toLowerCase() === lower)
+  if (byLower.length > 1) return ambiguous(byLower, 'name')
+  return byLower[0] ?? null
 }
 
 /**
@@ -144,14 +162,13 @@ export async function resolveTeammate(
       'Teammate reference is empty: name an agent by id, role, or name.',
     )
   }
-  // M15 follow-up, verified 2026-11-24: this projection stays. The key
-  // path does not need the teammate's saved key — teamAsk answers the
-  // reply with the run's key (input.agentKey) and reads only
-  // systemPrompt/maxTokenBudget/model/name off the resolved teammate —
-  // so stripping userApiKey here removes nothing any caller consumes.
+  // The teammate's saved key MUST ride along: ask-a-teammate answers on
+  // the TEAMMATE's own key chain, not the asker's (connected-agents
+  // fix). The encrypted value is decrypted only inside the run-key
+  // resolver at call time and never logged or returned to a client.
   const agents = (await db
     .collection('agents')
-    .find({ userId }, { projection: { userApiKey: 0 } })
+    .find({ userId })
     .toArray()) as unknown as Agent[]
   const agent = pickTeammate(agents, trimmed)
   if (!agent) {

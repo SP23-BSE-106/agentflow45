@@ -30,7 +30,8 @@ export type ShapedWebhookResponse = {
 
 function saneStatus(statusCode: unknown): number {
   const n = Number(statusCode)
-  if (Number.isInteger(n) && n >= 100 && n <= 599) return n
+  // 204/304 cannot carry a body (Response throws); keep to body-safe codes.
+  if (Number.isInteger(n) && n >= 200 && n <= 599 && n !== 204 && n !== 304) return n
   return 200
 }
 
@@ -56,10 +57,18 @@ export function shapeRespondResponse(
   config: RespondToWebhookConfig,
   fallbackBody: string,
 ): ShapedWebhookResponse {
-  const body = typeof config.body === 'string' && config.body.length > 0
+  // A {{ }} template body is not evaluated here; returning it literally
+  // would send the caller raw template text. Use the run output instead.
+  const body = typeof config.body === 'string' && config.body.length > 0 && !config.body.includes('{{')
     ? config.body
     : fallbackBody
-  const headers: Record<string, string> = { ...(config.headers || {}) }
+  const headers: Record<string, string> = {}
+  for (const [key, value] of Object.entries(config.headers || {})) {
+    if (typeof value !== 'string') continue
+    // Hop-by-hop / framing headers from config would corrupt the reply.
+    if (['content-length', 'transfer-encoding', 'connection'].includes(key.toLowerCase())) continue
+    headers[key] = value
+  }
   const lowerKeys = Object.keys(headers).map((k) => k.toLowerCase())
   if (!lowerKeys.includes('content-type')) {
     headers['content-type'] = looksLikeJson(body)

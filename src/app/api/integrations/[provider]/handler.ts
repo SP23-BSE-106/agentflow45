@@ -15,7 +15,11 @@
  *          rejected. Providers with no test keep today's save behaviour,
  *          and the response says so honestly.
  *   DELETE /api/integrations/[provider] — disconnect: revoke at the provider
- *            (best-effort) and delete the stored credential row.
+ *            (best-effort) and DETACH the stored row (it stays in
+ *            Credentials, serving no app, until reconnected or deleted
+ *            there). The shared Google row needs { confirmShared: true }
+ *            because disconnecting it disconnects every Google app;
+ *            without it the route answers 409 naming them.
  *
  * Auth: guests may GET status (connected:false); POST/DELETE are
  * signed-in only. Ownership is enforced by the credential store
@@ -35,9 +39,21 @@ import { getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
 import { getIntegration } from '@/lib/integrations/registry'
 import { buildConnectionStatus, findProviderCredential } from '@/lib/integrations/connections'
 import { INTEGRATION_CREDENTIAL_TYPES } from '@/lib/integrations/credentials'
-import { adoptCredentialProvider, deleteCredential, getCredential, saveCredential } from '@/lib/credentials/store'
+import {
+  adoptCredentialProvider,
+  detachCredential,
+  getCredential,
+  markCredentialTested,
+  saveCredential,
+  validateCredentialUrls,
+} from '@/lib/credentials/store'
+import { GOOGLE_PROVIDERS, SHARED_GOOGLE_TYPE, providerDisplayName } from '@/lib/credentials/providerMap'
 import { testIntegrationCredentials, verifyOperationFor } from '@/lib/integrations/verify'
 import { IntegrationError } from '@/lib/integrations/errors'
+import { errorResponse, logError } from '@/lib/api/errors'
+import { readJsonObject } from '@/lib/api/body'
+import { isCrossOriginRequest } from '@/lib/originCheck'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
 
 const MAX_NAME_LENGTH = 100
 const MAX_FIELD_LENGTH = 4096
@@ -52,12 +68,46 @@ function badRequest(message: string) {
   return NextResponse.json({ error: message }, { status: 400 })
 }
 
+/**
+ * POST/DELETE here run real outbound provider calls (credential tests,
+ * token refresh, revoke) — expensive and an oracle for guessing keys —
+ * so they are throttled like the other mutating routes, and a browser
+ * cross-origin call is refused (the session cookie must not ride CSRF).
+ */
+async function guardMutation(request: NextRequest): Promise<NextResponse | null> {
+  if (isCrossOriginRequest(request)) {
+    return NextResponse.json({ error: 'Cross-origin requests are not allowed here.' }, { status: 403 })
+  }
+  const rl = await rateLimit(`integrations:write:${getClientIp(request)}`, {
+    windowMs: 60_000,
+    max: 20,
+  })
+  if (!rl.ok) {
+    return NextResponse.json(
+      { error: 'Too many requests. Wait a minute and try again.', retryAfterMs: rl.retryAfterMs },
+      { status: 429 },
+    )
+  }
+  return null
+}
+
+/** Trim field values and drop empties before validation/storage. */
+function cleanFields(fields: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(fields)) {
+    if (typeof value === 'string' && value.trim()) out[key] = value.trim()
+  }
+  return out
+}
+
 export async function GET(_request: NextRequest, { params }: RouteParams) {
   try {
     const { provider } = await params
     const adapter = await loadAdapter(provider)
-    if (!adapter) return NextResponse.json({ error: `Unknown integration: ${provider}` }, { status: 404 })
+    if (!adapter) return NextResponse.json({ error: 'Unknown integration.' }, { status: 404 })
     const auth = await getOptionalAuth()
+    // Database/config fault during verification: plain 503, never 401/guest.
+    if (auth instanceof NextResponse) return auth
     if (auth === 'invalid') return loginRequiredResponse()
     const userId = auth === 'guest' ? null : auth.userId
     const status = await buildConnectionStatus(adapter, userId)
@@ -78,27 +128,68 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
       canTest: verify !== null,
     })
   } catch (error) {
-    console.error('[integrations] status failed:', error)
-    return NextResponse.json({ error: 'Failed to read integration status' }, { status: 500 })
+    logError('integrations status failed', error)
+    return errorResponse(error, 'Failed to read integration status. Try again.')
   }
 }
 
 export async function POST(request: NextRequest, { params }: RouteParams) {
+  const guarded = await guardMutation(request)
+  if (guarded) return guarded
   try {
     const { provider } = await params
     const adapter = await loadAdapter(provider)
-    if (!adapter) return NextResponse.json({ error: `Unknown integration: ${provider}` }, { status: 404 })
+    if (!adapter) return NextResponse.json({ error: 'Unknown integration.' }, { status: 404 })
     const auth = await getOptionalAuth()
+    // Database/config fault during verification: plain 503, never 401/guest.
+    if (auth instanceof NextResponse) return auth
     if (auth === 'invalid' || auth === 'guest') return loginRequiredResponse()
     const userId = auth.userId
 
-    const body = await request.json().catch(() => null)
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return badRequest('Invalid request body')
+    // Strict body: malformed JSON / non-object is a plain 400, and an
+    // oversized payload is a 413 before parsing (fields cap at 4096
+    // chars each; 64 KiB covers every credential type's field set).
+    const parsedBody = await readJsonObject(request, 64 * 1024)
+    if (!parsedBody.ok) return parsedBody.response
+    const body = parsedBody.body
+    // Wrong types are refused, never silently reinterpreted: a numeric
+    // credentialId used to fall through to the generic action error,
+    // and a numeric name used to silently become the display name.
+    if (body.credentialId !== undefined && typeof body.credentialId !== 'string') {
+      return badRequest('credentialId must be text.')
+    }
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      return badRequest('name must be text.')
+    }
+    if (
+      body.fields !== undefined &&
+      (typeof body.fields !== 'object' || body.fields === null || Array.isArray(body.fields))
+    ) {
+      return badRequest('fields must be an object of field names and values.')
     }
     const action = typeof body.action === 'string' ? body.action : ''
     const credentialType = INTEGRATION_CREDENTIAL_TYPES[adapter.credentialType]
     if (!credentialType) return badRequest(`Unknown credential type for ${adapter.displayName}`)
+
+    if (action === 'test' && typeof body.credentialId === 'string') {
+      // Test the already-saved connection (guided providers only): a
+      // pass stamps testedAt; a failure says so plainly.
+      if (!verifyOperationFor(adapter.id)) {
+        return badRequest(`${adapter.displayName} has no automatic test yet, so the saved key cannot be checked here.`)
+      }
+      const existing = await getCredential(userId, body.credentialId)
+      if (!existing) return NextResponse.json({ error: 'Credential not found' }, { status: 404 })
+      if (existing.type !== adapter.credentialType) {
+        return badRequest(`That credential is a ${existing.type} credential, not a ${adapter.credentialType} credential`)
+      }
+      if (existing.providerId && existing.providerId !== adapter.id) {
+        return badRequest(`That credential is already connected to ${existing.providerId}, not ${adapter.displayName}`)
+      }
+      const result = await testIntegrationCredentials(adapter, existing.fields)
+      if (result.ok) await markCredentialTested(userId, body.credentialId)
+      const status = await buildConnectionStatus(adapter, userId)
+      return NextResponse.json({ ok: result.ok, message: result.message, operation: result.operation, tested: status.tested, testedAt: status.testedAt })
+    }
 
     if (action === 'test' && body.fields && typeof body.fields === 'object') {
       // Guided test (D7): run the provider's cheap read call against
@@ -112,7 +203,10 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           return badRequest('Credential fields must be text of at most 4096 characters')
         }
       }
-      const result = await testIntegrationCredentials(adapter, fields)
+      const cleaned = cleanFields(fields)
+      const urlError = validateCredentialUrls(cleaned)
+      if (urlError) return badRequest(urlError)
+      const result = await testIntegrationCredentials(adapter, cleaned)
       return NextResponse.json({ ok: result.ok, message: result.message, operation: result.operation })
     }
 
@@ -142,9 +236,9 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       if (verifyOperationFor(adapter.id) && !linkTest.ok) {
         return NextResponse.json({ error: linkTest.message }, { status: 400 })
       }
-      if (!existing.providerId) {
-        await adoptCredentialProvider(userId, body.credentialId, adapter.id)
-      }
+      await adoptCredentialProvider(userId, body.credentialId, adapter.id, {
+        tested: Boolean(verifyOperationFor(adapter.id)) && linkTest.ok,
+      })
       return NextResponse.json(await buildConnectionStatus(adapter, userId))
     }
 
@@ -161,7 +255,10 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           return badRequest('Credential fields must be text of at most 4096 characters')
         }
       }
-      const validation = adapter.validateCredentials(fields)
+      const cleaned = cleanFields(fields)
+      const urlError = validateCredentialUrls(cleaned)
+      if (urlError) return badRequest(urlError)
+      const validation = adapter.validateCredentials(cleaned)
       if (!validation.ok) {
         return badRequest(`Missing required field(s): ${validation.missing.join(', ')}`)
       }
@@ -169,13 +266,23 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       // rejects is never stored. Providers with no test keep today's
       // save behaviour — testIntegrationCredentials says so honestly,
       // and the save below only skips when a real test ran and failed.
-      const saveTest = await testIntegrationCredentials(adapter, fields)
+      const saveTest = await testIntegrationCredentials(adapter, cleaned)
       if (verifyOperationFor(adapter.id) && !saveTest.ok) {
         return NextResponse.json({ error: saveTest.message }, { status: 400 })
       }
-      const id = await saveCredential(userId, adapter.credentialType, name, fields, adapter.id)
+      const tested = Boolean(verifyOperationFor(adapter.id)) && saveTest.ok
+      const id = await saveCredential(userId, adapter.credentialType, name, cleaned, adapter.id, { tested })
       const status = await buildConnectionStatus(adapter, userId)
-      return NextResponse.json({ ...status, credentialId: id }, { status: 201 })
+      return NextResponse.json(
+        {
+          ...status,
+          credentialId: id,
+          note: tested
+            ? `${adapter.displayName} answered the test, so this connection is marked tested.`
+            : `${adapter.displayName} has no automatic test, so this key is saved but not tested yet.`,
+        },
+        { status: 201 },
+      )
     }
 
     if (action === 'refresh') {
@@ -196,34 +303,65 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         const message = error instanceof IntegrationError ? error.message : 'Refresh failed.'
         return NextResponse.json({ error: message }, { status: 502 })
       }
+      // Lane D: adapter-returned fields are re-validated before saving.
+      if (
+        !updated || typeof updated !== 'object' || Array.isArray(updated) ||
+        Object.values(updated).some((v) => typeof v !== 'string' || v.length > 8192)
+      ) {
+        return NextResponse.json({ error: 'Refresh failed.' }, { status: 502 })
+      }
       await saveCredential(userId, adapter.credentialType, current.name, updated, adapter.id)
       return NextResponse.json(await buildConnectionStatus(adapter, userId))
     }
 
     return badRequest("action must be 'test' (with fields), 'connect' (with credentialId or fields) or 'refresh'")
   } catch (error) {
-    console.error('[integrations] connect failed:', error)
-    return NextResponse.json({ error: 'Failed to connect integration' }, { status: 500 })
+    logError('integrations connect failed', error)
+    return errorResponse(error, 'Failed to connect integration. Try again.')
   }
 }
 
-export async function DELETE(_request: NextRequest, { params }: RouteParams) {
+export async function DELETE(request: NextRequest, { params }: RouteParams) {
+  const guarded = await guardMutation(request)
+  if (guarded) return guarded
   try {
     const { provider } = await params
     const adapter = await loadAdapter(provider)
-    if (!adapter) return NextResponse.json({ error: `Unknown integration: ${provider}` }, { status: 404 })
+    if (!adapter) return NextResponse.json({ error: 'Unknown integration.' }, { status: 404 })
     const auth = await getOptionalAuth()
+    // Database/config fault during verification: plain 503, never 401/guest.
+    if (auth instanceof NextResponse) return auth
     if (auth === 'invalid' || auth === 'guest') return loginRequiredResponse()
     const userId = auth.userId
 
     const credential = await findProviderCredential(userId, adapter.credentialType, adapter.id)
     if (!credential) return NextResponse.json({ error: 'No credential saved for this integration' }, { status: 404 })
+    // The Google row is shared by every Google app: disconnecting it
+    // disconnects them all, so it needs an explicit confirmation that
+    // names the affected apps.
+    if (adapter.credentialType === SHARED_GOOGLE_TYPE) {
+      const body = await request.json().catch(() => null)
+      if (!body || body.confirmShared !== true) {
+        const affected = GOOGLE_PROVIDERS.map((id) => providerDisplayName(id))
+        return NextResponse.json(
+          {
+            error: `This Google connection is shared by ${affected.join(', ')}. Disconnecting it disconnects all of them. Confirm to continue.`,
+            code: 'confirm_shared',
+            affected,
+          },
+          { status: 409 },
+        )
+      }
+    }
     // Revoke at the provider first (best-effort — a provider outage
-    // must not block disconnect), then delete the local row.
+    // must not block disconnect), then DETACH the local row: it stays
+    // in Credentials, serving no app, until reconnected or deleted.
     let revoked = false
+    let revokeAttempted = false
     if (adapter.revokeCredentials) {
       const current = await getCredential(userId, credential.id)
       if (current) {
+        revokeAttempted = true
         try {
           revoked = (await adapter.revokeCredentials(current.fields, {})).revoked
         } catch {
@@ -231,11 +369,16 @@ export async function DELETE(_request: NextRequest, { params }: RouteParams) {
         }
       }
     }
-    const deleted = await deleteCredential(userId, credential.id)
-    if (!deleted) return NextResponse.json({ error: 'Credential not found' }, { status: 404 })
-    return NextResponse.json({ success: true, disconnected: true, revoked })
+    const detached = await detachCredential(userId, credential.id)
+    if (!detached) return NextResponse.json({ error: 'Credential not found' }, { status: 404 })
+    const note = revoked
+      ? `${adapter.displayName} is disconnected and the key was revoked at the provider. The saved row stays in Credentials; reconnecting will need a fresh key.`
+      : revokeAttempted
+        ? `${adapter.displayName} is disconnected here, but the provider did not confirm revoking the key — it may still be live at ${adapter.displayName}. The saved row stays in Credentials; delete it there or revoke the key at the provider to kill it.`
+        : `${adapter.displayName} is disconnected here. The key was not revoked at the provider (this app offers no revoke), so it may still be live there. The saved row stays in Credentials; delete it there or revoke the key at the provider to kill it.`
+    return NextResponse.json({ success: true, disconnected: true, detached: true, revoked, note })
   } catch (error) {
-    console.error('[integrations] disconnect failed:', error)
-    return NextResponse.json({ error: 'Failed to disconnect integration' }, { status: 500 })
+    logError('integrations disconnect failed', error)
+    return errorResponse(error, 'Failed to disconnect integration. Try again.')
   }
 }

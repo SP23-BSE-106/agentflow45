@@ -3,10 +3,10 @@ import { ObjectId } from 'mongodb'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { ensureAgentVersionsIndex, saveAgentVersion } from '@/lib/agentVersionStore'
 import { checkPermission } from '@/lib/permissions'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 
 export async function GET(
   request: NextRequest,
@@ -23,8 +23,9 @@ export async function GET(
   let userId: string
   try {
     userId = (await verifyJwtSession(token)).sub
-  } catch {
-    return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+  } catch (error) {
+    // DB/config fault is a plain 503, not \"log in again\" (merge round).
+    return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
   }
 
   const { id } = await params
@@ -36,7 +37,12 @@ export async function GET(
   const agent = await db.collection('agents').findOne({ _id: new ObjectId(id), userId })
   if (!agent) return NextResponse.json({ error: 'Not found' }, { status: 404 })
 
-  const limit = Math.min(100, Math.max(1, Number(request.nextUrl.searchParams.get('limit')) || 20))
+  const rawLimit = request.nextUrl.searchParams.get('limit')
+  const parsedLimit = rawLimit === null ? 20 : Number(rawLimit)
+  if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+    return NextResponse.json({ error: 'limit must be a positive whole number.' }, { status: 400 })
+  }
+  const limit = Math.min(100, parsedLimit)
   await ensureAgentVersionsIndex(db)
   const versions = await db
     .collection('agent_versions')
@@ -74,8 +80,9 @@ export async function POST(
   let userId: string
   try {
     userId = (await verifyJwtSession(token)).sub
-  } catch {
-    return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+  } catch (error) {
+    // DB/config fault is a plain 503, not \"log in again\" (merge round).
+    return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
   }
 
   const { id, version } = await params
@@ -83,7 +90,7 @@ export async function POST(
     return NextResponse.json({ error: 'Invalid agent ID' }, { status: 400 })
   }
   const versionNumber = Number(version)
-  if (version === undefined || !Number.isFinite(versionNumber)) {
+  if (version === undefined || !Number.isInteger(versionNumber) || versionNumber < 1) {
     return NextResponse.json({ error: 'Invalid version' }, { status: 400 })
   }
 
@@ -106,7 +113,7 @@ export async function POST(
     return NextResponse.json({ error: `No version ${versionNumber} for this agent` }, { status: 404 })
   }
   if (!snapshot.workflow) {
-    return NextResponse.json({ error: `Version ${versionNumber} has no workflow to restore` }, { status: 409 })
+    return NextResponse.json({ error: `Version ${versionNumber} has no agent steps to restore` }, { status: 409 })
   }
 
   const restored = await db.collection('agents').findOneAndUpdate(

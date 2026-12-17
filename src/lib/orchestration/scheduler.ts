@@ -71,22 +71,30 @@ export async function scheduleParallel(
     return task.dependsOnTaskIds.every((dep) => completed.has(dep))
   }
 
+  // On cancel / timeout / message-cap: only UNSTARTED tasks are marked
+  // cancelled. Tasks already running are awaited to settlement before
+  // returning — returning while they still run would report counts
+  // that mutate after the caller has finalised the run, and their
+  // side effects would land after the run was declared finished.
+  const stopAndSettle = async (): Promise<void> => {
+    for (const id of remaining) cancelled.add(id)
+    remaining.clear()
+    if (active.size > 0) await Promise.allSettled([...active])
+  }
+
   while (remaining.size > 0 || active.size > 0) {
     if (config.isCancelled && (await config.isCancelled())) {
-      for (const id of remaining) cancelled.add(id)
-      remaining.clear()
+      await stopAndSettle()
       break
     }
     // ── Run-level timeout ────────────────────────────────────────────
     if (Date.now() - startTime > config.maxRunDurationMs) {
-      for (const id of remaining) cancelled.add(id)
-      remaining.clear()
+      await stopAndSettle()
       break
     }
 
     if (config.getMessageCount && (await config.getMessageCount()) >= config.maxMessagesPerRun) {
-      for (const id of remaining) cancelled.add(id)
-      remaining.clear()
+      await stopAndSettle()
       break
     }
 

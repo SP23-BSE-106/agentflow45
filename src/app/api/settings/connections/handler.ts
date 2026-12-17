@@ -1,4 +1,5 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
 
 import { buildConnectionRows } from '@/lib/connections'
 import { loadStoredKeyRows } from '@/lib/storedProviderKey'
@@ -19,8 +20,12 @@ import { getOptionalAuth, loginRequiredResponse } from '@/lib/auth/session'
  * No key material is ever returned: a stored key shows only its last
  * four characters, an env key only that it is set.
  */
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const rl = await rateLimit(`settings:connections:${getClientIp(request)}`, { windowMs: 60_000, max: 60 })
+  if (!rl.ok) return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
   const auth = await getOptionalAuth()
+  // Database/config fault during verification: plain 503, never 401/guest.
+  if (auth instanceof NextResponse) return auth
   if (auth === 'invalid') return loginRequiredResponse()
 
   const stored = auth === 'guest' ? [] : await loadStoredKeyRows(auth.userId)

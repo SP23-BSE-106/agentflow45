@@ -257,13 +257,19 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   for (let i = 0; i < a.length; i++) {
     const x = a[i]
     const y = b[i]
+    // A non-finite entry (corrupt stored vector) must score 0, not NaN:
+    // NaN comparisons are all false, so a NaN score slips past every
+    // similarity threshold and sort instead of being dropped.
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return 0
     dot += x * y
     normA += x * x
     normB += y * y
   }
 
   const denominator = Math.sqrt(normA) * Math.sqrt(normB)
-  return denominator === 0 ? 0 : dot / denominator
+  if (denominator === 0) return 0
+  // Clamp floating-point overshoot so the result stays in [-1, 1].
+  return Math.max(-1, Math.min(1, dot / denominator))
 }
 
 /**
@@ -273,8 +279,27 @@ export function cosineSimilarity(a: number[], b: number[]): number {
  * caller can roll back instead of persisting a partial ingest.
  */
 export async function generateEmbeddings(texts: string[], concurrency = 4): Promise<number[][]> {
+  // Validate before any model work. The old code fed `concurrency`
+  // straight into Math.min/Math.max: NaN produced zero workers and
+  // resolved with an array of holes (length looked right, every vector
+  // undefined), which callers could persist as missing embeddings.
+  // Empty texts are likewise rejected up front, so a batch never embeds
+  // half its chunks and then fails on an empty one.
+  if (!Array.isArray(texts)) {
+    throw new TypeError('generateEmbeddings requires an array of texts')
+  }
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new RangeError(`concurrency must be a positive integer, received ${String(concurrency)}`)
+  }
+  for (let i = 0; i < texts.length; i++) {
+    if (typeof texts[i] !== 'string' || texts[i].trim().length === 0) {
+      throw new Error(`Cannot generate an embedding for empty text (index ${i})`)
+    }
+  }
+  if (texts.length === 0) return []
+
   const results: number[][] = new Array(texts.length)
-  const workers = Math.max(1, Math.min(concurrency, texts.length))
+  const workers = Math.min(concurrency, texts.length)
   let next = 0
   const runWorker = async () => {
     while (next < texts.length) {
@@ -284,5 +309,12 @@ export async function generateEmbeddings(texts: string[], concurrency = 4): Prom
     }
   }
   await Promise.all(Array.from({ length: workers }, () => runWorker()))
+  // 1:1 guarantee: one real vector per input text, in input order —
+  // never a hole a caller could store as a chunk without an embedding.
+  for (let i = 0; i < results.length; i++) {
+    if (!Array.isArray(results[i]) || results[i].length !== EMBEDDING_DIMENSION) {
+      throw new Error(`Embedding missing or malformed for text at index ${i}`)
+    }
+  }
   return results
 }

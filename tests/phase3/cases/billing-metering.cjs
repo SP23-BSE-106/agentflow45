@@ -18,7 +18,6 @@ const {
   getMonthlyUsage,
   countAgents,
   countKbDocuments,
-  countTeamSeats,
   monthKey,
 } = require('@/lib/billing/metering')
 
@@ -33,11 +32,9 @@ test('billing: recordUsage counts each kind separately for the month', async () 
   await recordUsage(db(), { userId: USER_A, kind: 'run' })
   await recordUsage(db(), { userId: USER_A, kind: 'run' })
   await recordUsage(db(), { userId: USER_A, kind: 'agent_create' })
-  await recordUsage(db(), { userId: USER_A, kind: 'seat_add' })
   const usage = await getMonthlyUsage(db(), { userId: USER_A })
   assert.strictEqual(usage.runs, 2)
   assert.strictEqual(usage.agentCreates, 1)
-  assert.strictEqual(usage.seatAdds, 1)
   assert.strictEqual(usage.kbDocuments, 0)
   assert.strictEqual(usage.month, monthKey())
 })
@@ -55,20 +52,15 @@ test('billing: usage is per user — B never inflates A', async () => {
   assert.strictEqual(b.runs, 5)
 })
 
-test('billing: team rows belong to the team, not to personal usage', async () => {
+test('billing: historical team-scoped rows count toward the user total', async () => {
   const teamId = new ObjectId().toString()
   await recordUsage(db(), { userId: USER_A, kind: 'run' })
-  await recordUsage(db(), { userId: USER_A, teamId, kind: 'run' })
-  await recordUsage(db(), { userId: USER_A, teamId, kind: 'run' })
-  const personal = await getMonthlyUsage(db(), { userId: USER_A })
-  const team = await getMonthlyUsage(db(), { userId: USER_A, teamId })
-  const otherTeam = await getMonthlyUsage(db(), {
-    userId: USER_A,
-    teamId: new ObjectId().toString(),
+  await db().collection('usage_records').insertOne({
+    userId: USER_A, teamId, kind: 'run', amount: 1,
+    month: monthKey(), createdAt: new Date(),
   })
-  assert.strictEqual(personal.runs, 1)
-  assert.strictEqual(team.runs, 2)
-  assert.strictEqual(otherTeam.runs, 0)
+  const usage = await getMonthlyUsage(db(), { userId: USER_A })
+  assert.strictEqual(usage.runs, 2)
 })
 
 // Port amendment A8 (2026-12-01): the pinned rows were 2026-12-31 /
@@ -118,37 +110,4 @@ test('billing: countKbDocuments reads rag_documents, owner-scoped', async () => 
   await db().collection('rag_documents').insertOne({ _id: new ObjectId(), userId: USER_B })
   assert.strictEqual(await countKbDocuments(db(), USER_A), 2)
   assert.strictEqual(await countKbDocuments(db(), USER_B), 1)
-})
-
-test('billing: countTeamSeats — no rows is 0, membership rows are the count', async () => {
-  const teamId = new ObjectId()
-  assert.strictEqual(await countTeamSeats(db(), teamId.toString()), 0)
-  assert.strictEqual(await countTeamSeats(db(), 'not-an-objectid'), 0)
-  await db().collection('teams').insertOne({
-    _id: teamId,
-    name: 'Test team',
-    ownerId: USER_A,
-    createdAt: new Date(),
-  })
-  // Owner alone: one membership row, one seat.
-  await db().collection('team_memberships').insertOne({
-    teamId: teamId.toString(),
-    userId: USER_A,
-    role: 'owner',
-    addedAt: new Date(),
-  })
-  assert.strictEqual(await countTeamSeats(db(), teamId.toString()), 1)
-  await db().collection('team_memberships').insertOne({
-    teamId: teamId.toString(),
-    userId: USER_B,
-    role: 'member',
-    addedAt: new Date(),
-  })
-  await db().collection('team_memberships').insertOne({
-    teamId: teamId.toString(),
-    userId: 'cccccccccccccccccccccccc',
-    role: 'member',
-    addedAt: new Date(),
-  })
-  assert.strictEqual(await countTeamSeats(db(), teamId.toString()), 3)
 })

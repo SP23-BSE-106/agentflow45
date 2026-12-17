@@ -68,6 +68,7 @@ export const MARKETING_DEFINITIONS: ConnectorDefinition[] = [
         path: '/sms/json',
         inputSchema: z.object({ from: z.string().min(1), to: z.string().min(1), text: z.string().min(1) }),
         body: ['from', 'to', 'text'],
+        errorPayload: 'vonageMessages',
       },
     ],
   },

@@ -219,7 +219,7 @@ test('a2a-generate: compact AI output with an executeWorkflow node expands', asy
   const ask = expanded.workflow.nodes.find((n) => n.type === 'executeWorkflow')
   assert.ok(ask, 'expanded workflow must carry the ask step')
   assert.strictEqual(ask.config.workflowName, 'billing agent')
-  assert.strictEqual(ask.name, 'Execute Workflow')
+  assert.strictEqual(ask.name, 'Ask another agent')
 })
 
 test('a2a-generate: expansion still rejects an unknown node type', async () => {

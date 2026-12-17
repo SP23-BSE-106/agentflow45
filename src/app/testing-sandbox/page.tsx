@@ -9,38 +9,6 @@ import { useSearchParams } from "next/navigation";
 import { Send, RefreshCw, ArrowLeft, ChevronRight } from "lucide-react";
 import { BuilderLayout } from "@/components/layout/BuilderLayout";
 import { Button } from "@/components/ui/Button";
-import {
-  AGENT_CHAT_ENDPOINT,
-  AGENT_CHAT_TIME_BUDGET_MINUTES,
-  AGENT_CHAT_TURN_CAP,
-  buildAgentChatRequest,
-  chatEndStateText,
-  countChatTurns,
-  freeTierQuotaWarning,
-  parseAgentChatResponse,
-  validateAgentChatPick,
-} from "@/lib/agentChatRules";
-/**
- * G3a (gap-close): the transcript loads on demand. It only renders when
- * a run is linked or a chat started on this page, so it is kept out of
- * the initial bundle; the placeholder below is what shows while
- * its chunk loads. `ssr: false` — the transcript is interaction-only,
- * never first paint, and the page itself is a client component.
- */
-const TeamConversation = dynamic(
-  () => import("@/components/runs/TeamConversation").then((m) => ({ default: m.TeamConversation })),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="panel rounded-md p-4" role="status" aria-label="Loading conversation">
-        <p className="text-xs font-semibold">Loading conversation…</p>
-        <p className="mt-1 text-xs leading-relaxed text-muted">
-          The team conversation is loading.
-        </p>
-      </div>
-    ),
-});
-import { isLiveRunStatus, type TeamMessage } from "@/lib/teamConversation";
 import { loadGuestWorkflow, type GuestWorkflow } from "@/lib/guestWorkflow";
 import {
   capHistory,
@@ -108,26 +76,12 @@ function TestingSandboxInner() {
   const searchParams = useSearchParams();
   const agentId = searchParams?.get("agentId");
   const agentName = searchParams?.get("name") || "Your agent";
-  // A team conversation exists only for a persisted run. The sandbox
-  // opens one when linked with ?runId=<id> (e.g. from a run view); a
-  // plain sandbox run has no run id and shows no team UI.
-  const runId = searchParams?.get("runId");
-  // Agent-to-agent chat (Job 3, Phase 2 — Lane F): ?chat=1 opens the
-  // two-agent chat mode; ?agentA= / ?agentB= / ?task= pre-pick the two
-  // agents and the task (set by the "Chat between agents" entry on the
-  // orchestrate page). Chat mode is a switch on this page, not a
-  // rewrite — the single-agent chat below is untouched when it is off.
-  const chatParam = searchParams?.get("chat") === "1";
-  const chatAgentAParam = searchParams?.get("agentA") || "";
-  const chatAgentBParam = searchParams?.get("agentB") || "";
-  const chatTaskParam = searchParams?.get("task") || "";
-
   const [input, setInput] = React.useState("");
   // Guest mode: no agentId and a workflow held in this browser (no account).
   // Loaded after mount so the first render matches the server render.
   const [guestWorkflow, setGuestWorkflow] = React.useState<GuestWorkflow | null>(null);
   const isGuestRun = !agentId && guestWorkflow !== null;
-  const guestName = guestWorkflow?.name ?? "Your workflow";
+  const guestName = guestWorkflow?.name ?? "Your agent";
   const displayName = agentId ? agentName : guestWorkflow ? guestName : agentName;
   const [chatHistory, setChatHistory] = React.useState<ChatMessage[]>([
     { role: "assistant", text: `Connected to ${displayName}. Send a message and I'll run it through your steps, showing each one as it goes.` }
@@ -159,6 +113,7 @@ function TestingSandboxInner() {
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const lastQuestionRef = React.useRef<string | null>(null);
   const [kbStatus, setKbStatus] = React.useState<{ documents: number; chunks: number } | null>(null);
+  const [kbError, setKbError] = React.useState(false);
   // On small screens the trace is a tab, not a hidden panel: below `md` the
   // chat and the trace share the screen and the user picks which to see.
   const [mobileTab, setMobileTab] = React.useState<"chat" | "trace">("chat");
@@ -169,204 +124,42 @@ function TestingSandboxInner() {
   // deletes them from Your Files. While detached, file chat is scoped
   // to no documents; uploading or re-attaching restores access.
   const [filesDetached, setFilesDetached] = React.useState(false);
-
-  // ── Chat between agents (Lane F) ──────────────────────────────────
-  // Additive state only: nothing here touches the single-agent flow.
-  type ChatAgent = { _id: string; name: string; role?: string };
-  const [chatMode, setChatMode] = React.useState(chatParam);
-  const [chatAgents, setChatAgents] = React.useState<ChatAgent[]>([]);
-  const [chatAgentsLoading, setChatAgentsLoading] = React.useState(false);
-  const [agentAId, setAgentAId] = React.useState("");
-  const [agentBId, setAgentBId] = React.useState("");
-  const [chatTask, setChatTask] = React.useState(chatTaskParam);
-  const [chatStarting, setChatStarting] = React.useState(false);
-  const [chatError, setChatError] = React.useState<string | null>(null);
-  const [chatRunId, setChatRunId] = React.useState<string | null>(null);
-  const [chatStatus, setChatStatus] = React.useState<string | null>(null);
-  const [chatFinalText, setChatFinalText] = React.useState("");
-  const [chatFailureReason, setChatFailureReason] = React.useState("");
-  const [chatLlmCalls, setChatLlmCalls] = React.useState<number | null>(null);
-  const [chatInitialMessages, setChatInitialMessages] = React.useState<TeamMessage[]>([]);
-  const [chatTurns, setChatTurns] = React.useState(0);
-
-  // Chat agents: the user's own agents, loaded when chat mode opens.
-  // Pre-picks from ?agentA= / ?agentB= apply only when the id is in
-  // the loaded list — a stale or foreign id is ignored, never trusted —
-  // and never overwrite a pick the user already made while loading.
-  // The load runs in an async step (not synchronously in the effect
-  // body) so the state writes happen in a callback, per the
-  // set-state-in-effect rule — same pattern as the greeting effect.
-  React.useEffect(() => {
-    if (!chatMode) return;
-    let cancelled = false;
-    (async () => {
-      if (!cancelled) setChatAgentsLoading(true);
-      try {
-        const res = await fetch("/api/agents", { credentials: "include" });
-        const data = await res.json().catch(() => []);
-        if (cancelled) return;
-        const list: ChatAgent[] = Array.isArray(data) ? data : [];
-        setChatAgents(list);
-        const ids = new Set(list.map((a) => a._id));
-        if (chatAgentAParam && ids.has(chatAgentAParam)) {
-          setAgentAId((prev) => prev || chatAgentAParam);
-        }
-        if (chatAgentBParam && chatAgentBParam !== chatAgentAParam && ids.has(chatAgentBParam)) {
-          setAgentBId((prev) => prev || chatAgentBParam);
-        }
-      } catch {
-        if (!cancelled) setChatAgents([]);
-      } finally {
-        if (!cancelled) setChatAgentsLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // Pre-picks are read only for the fresh chat-mode open; the user
-    // owns the picks after that, so a later param change must not
-    // overwrite them.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatMode]);
-
-  /**
-   * Start a chat between two agents (C4/C7). The pick guard runs first
-   * (same agent twice, fewer than two agents); the start call is the
-   * frozen J3 shape — POST /api/orchestrate {agentAId, agentBId, task} —
-   * and the reply's run id mounts the live transcript below. A start
-   * that fails shows the server's own words; a reply with no run id is
-   * refused rather than shown as a running chat.
-   */
-  const startAgentChat = async () => {
-    const pick = validateAgentChatPick(agentAId, agentBId, chatAgents.length);
-    if (!pick.ok) {
-      setChatError(pick.error);
-      return;
-    }
-    if (!chatTask.trim()) {
-      setChatError("Write what the two agents should talk about first.");
-      return;
-    }
-    setChatStarting(true);
-    setChatError(null);
-    setChatRunId(null);
-    setChatStatus(null);
-    setChatFinalText("");
-    setChatFailureReason("");
-    setChatLlmCalls(null);
-    setChatInitialMessages([]);
-    setChatTurns(0);
-    try {
-      const res = await fetch(AGENT_CHAT_ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildAgentChatRequest({ agentAId, agentBId }, chatTask)),
-        credentials: "include",
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const reason =
-          typeof data.error === "string" && data.error.trim()
-            ? data.error.trim()
-            : `The chat could not start (HTTP ${res.status}).`;
-        setChatError(reason);
-        return;
-      }
-      const parsed = parseAgentChatResponse(data);
-      if (!parsed.ok) {
-        setChatError(parsed.error);
-        return;
-      }
-      setChatRunId(parsed.chat.runId);
-      setChatStatus(parsed.chat.status);
-      setChatFinalText(parsed.chat.finalText);
-      setChatFailureReason(parsed.chat.error);
-      setChatLlmCalls(parsed.chat.llmCalls);
-      setChatInitialMessages(parsed.chat.messages);
-      setChatTurns(countChatTurns(parsed.chat.messages));
-    } catch {
-      setChatError("The chat could not start — check your connection and try again.");
-    } finally {
-      setChatStarting(false);
-    }
+  const filesDetachedRef = React.useRef(false);
+  const setDetached = (value: boolean) => {
+    filesDetachedRef.current = value;
+    setFilesDetached(value);
   };
-
-  // Live counters + end state for the chat (C7): while the chat run is
-  // live, re-read GET /api/runs/:runId every 10 s for its status,
-  // messages (turn count) and output (final text / failure reason).
-  // 10 s keeps the read budget in bounds — TeamConversation already
-  // polls messages every 2 s (30/min) plus its own status check
-  // (6/min), so 30 + 6 + 6 = 42 reads/min stays under the 60/min
-  // limit. A terminal status stops the poll; the transcript stays on
-  // screen either way, and a failed fetch keeps the last known state.
-  React.useEffect(() => {
-    if (!chatRunId || !chatStatus || !isLiveRunStatus(chatStatus)) return undefined;
-    let cancelled = false;
-    const refresh = async () => {
-      try {
-        const res = await fetch(`/api/runs/${chatRunId}`, { credentials: "include" });
-        if (!res.ok || cancelled) return;
-        const run = await res.json().catch(() => ({}));
-        if (cancelled) return;
-        if (typeof run.status === "string" && run.status) setChatStatus(run.status);
-        if (Array.isArray(run.messages)) setChatTurns(countChatTurns(run.messages));
-        // The run's output is an object for chat runs: text (final
-        // text), error (failure reason), status (the precise chat
-        // status — cap-exceeded / budget-exceeded — which the stored
-        // row status collapses to failed), llmCalls (measured count).
-        // Older string outputs still read as final text.
-        if (typeof run.output === "string" && run.output) setChatFinalText(run.output);
-        if (run.output && typeof run.output === "object") {
-          if (typeof run.output.text === "string" && run.output.text) {
-            setChatFinalText(run.output.text);
-          }
-          if (typeof run.output.error === "string" && run.output.error) {
-            setChatFailureReason(run.output.error);
-          }
-          if (typeof run.output.status === "string" && run.output.status) {
-            setChatStatus(run.output.status);
-          }
-          if (typeof run.output.llmCalls === "number" && run.output.llmCalls >= 0) {
-            setChatLlmCalls(Math.floor(run.output.llmCalls));
-          }
-        }
-      } catch {
-        /* keep the last known state — the transcript poll keeps going */
-      }
-    };
-    void refresh();
-    const interval = setInterval(() => {
-      void refresh();
-    }, 10000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [chatRunId, chatStatus]);
-
-  // Chat view, derived: the pick as it stands, the quota warning
-  // before start, whether the chat is live, and the one-line verdict
-  // once it ends. The failure reason comes from the run's output —
-  // GET /api/runs/:runId carries no separate error field — and falls
-  // back to the generic line when the server sent none.
-  const chatPick = validateAgentChatPick(agentAId, agentBId, chatAgents.length);
-  const chatQuotaWarning = chatMode ? freeTierQuotaWarning(AGENT_CHAT_TURN_CAP) : null;
-  const chatLive =
-    chatRunId !== null && chatStatus !== null && isLiveRunStatus(chatStatus);
-  const chatFinished = chatStatus !== null && !isLiveRunStatus(chatStatus);
-  const chatEndText =
-    chatFinished && chatStatus
-      ? chatEndStateText(chatStatus, {
-          finalText: chatFinalText,
-          error:
-            chatStatus === "failed"
-              ? chatFailureReason || chatFinalText || undefined
-              : undefined,
-        })
-      : null;
+  // This agent's files only (2026-12-16): when an agent is loaded, the
+  // panel lists/counts ONLY the files selected for that agent, from
+  // GET /api/agents/[id]/files — never the whole library. Deleted
+  // files never appear. No agent = the Your Files library chat, and
+  // the panel says so plainly.
+  const [agentFiles, setAgentFiles] = React.useState<{
+    scope: string;
+    files: Array<{ id: string; name: string; chunks: number }>;
+    documents: number;
+    chunks: number;
+  } | null>(null);
 
   const refreshKbStatus = React.useCallback(async () => {
     try {
+      if (agentId) {
+        const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/files`, { credentials: 'include' });
+        if (res.ok) {
+          const data = await res.json();
+          setAgentFiles({
+            scope: typeof data.scope === 'string' ? data.scope : 'selected',
+            files: Array.isArray(data.files) ? data.files : [],
+            documents: typeof data.documents === 'number' ? data.documents : 0,
+            chunks: typeof data.chunks === 'number' ? data.chunks : 0,
+          });
+          setKbStatus({ documents: data.documents ?? 0, chunks: data.chunks ?? 0 });
+          setKbError(false);
+        } else {
+          setKbError(true);
+        }
+        return;
+      }
       const res = await fetch('/api/rag/status', { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
@@ -374,16 +167,20 @@ function TestingSandboxInner() {
           documents: data.knowledge_base.documents,
           chunks: data.knowledge_base.chunks
         });
+        setKbError(false);
+      } else {
+        setKbError(true);
       }
     } catch (err) {
       console.warn('Failed to fetch KB status:', err);
+      setKbError(true);
     }
-  }, []);
+  }, [agentId]);
 
   const handleKbClear = () => {
     // Detach from this test session only — NO delete call. The files
     // stay in Your Files; real deletion happens only there.
-    setFilesDetached(true);
+    setDetached(true);
     setKbUploadMessage('✓ Files removed from this test only — they are still in Your Files');
     setTimeout(() => setKbUploadMessage(null), 4000);
   };
@@ -409,11 +206,37 @@ function TestingSandboxInner() {
 
       if (res.ok) {
         const data = await res.json();
-        setFilesDetached(false);
-        setKbUploadMessage(`✓ Added "${data.fileName}" (${data.totalChunks} pieces)`);
-        // Refresh KB status
+        setDetached(false);
+        // Attach to THIS agent (2026-12-16): uploading here used to add
+        // the file to the library only, while the panel implied the
+        // agent could read it. Now it is selected for this agent, so
+        // retrieval and suggested questions include exactly it.
+        let attached = false;
+        if (agentId && typeof data.documentId === 'string' && data.documentId) {
+          const attachRes = await fetch(`/api/agents/${encodeURIComponent(agentId)}/files`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ documentId: data.documentId }),
+            credentials: 'include',
+          }).catch(() => null);
+          attached = !!attachRes?.ok;
+        }
+        setKbUploadMessage(
+          agentId
+            ? attached
+              ? `✓ Added "${data.fileName}" (${data.totalChunks} pieces) and selected it for this agent`
+              : `✓ Added "${data.fileName}" to Your Files, but selecting it for this agent failed — pick it in the builder`
+            : `✓ Added "${data.fileName}" (${data.totalChunks} pieces)`,
+        );
         await refreshKbStatus();
-        setTimeout(() => setKbUploadMessage(null), 3000);
+        // Fresh suggestions from the newly attached file, if the user
+        // has not started chatting yet.
+        if (agentId && attached && !hasUserTurnRef.current) {
+          openingDoneRef.current = false;
+          setSuggestions([]);
+          setConversationId((id) => id + 1);
+        }
+        setTimeout(() => setKbUploadMessage(null), 4000);
       } else {
         // Never default to "Unauthorized": a Vercel gateway/timeout page or a
         // 404 returns HTML, `res.json()` fails, and the old `|| 'Unauthorized'`
@@ -456,8 +279,10 @@ function TestingSandboxInner() {
       {
         type: "sys",
         text: isGuestRun
-          ? `Connected to ${displayName} — running the workflow saved in this browser. Your files are not available as a guest.`
-          : `Connected to ${displayName} — answers come from your files and the AI, for real.`,
+          ? `Connected to ${displayName} — running ${displayName}, saved in this browser. Your files are not available as a guest.`
+          : agentId
+          ? `Connected to ${displayName} — this test reads only the files selected for this agent.`
+          : `Connected to ${displayName} — this is your files chat, over all of Your Files.`,
         time: "",
       },
       { type: "sys", text: "Ready. Send a message to try it out.", time: "" },
@@ -498,7 +323,7 @@ function TestingSandboxInner() {
   // call is Lane A's; this tree's route still rejects an empty input,
   // so until Lane A lands the fallback is what the user sees.
   React.useEffect(() => {
-    if (!agentId || chatMode) return;
+    if (!agentId) return;
     if (openingDoneRef.current) return;
     openingDoneRef.current = true;
     let cancelled = false;
@@ -507,7 +332,7 @@ function TestingSandboxInner() {
         const res = await fetch('/api/execute', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agentId, input: '', opening: true }),
+          body: JSON.stringify({ agentId, input: '', opening: true, test: true, ...(filesDetachedRef.current ? { filesDetached: true } : {}) }),
           credentials: 'include',
         });
         const data = await res.json().catch(() => ({}));
@@ -547,7 +372,7 @@ function TestingSandboxInner() {
     // bumps conversationId. askedQuestions is read only for the fresh
     // conversation, where Start over has just cleared it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId, conversationId, chatMode]);
+  }, [agentId, conversationId]);
 
   // Chips still on offer: the server's suggestions minus the questions
   // already asked this conversation. No regeneration call — the row
@@ -560,28 +385,12 @@ function TestingSandboxInner() {
   // Fetch knowledge base status — login-only, so guests never fetch it.
   React.useEffect(() => {
     if (isGuestRun) return;
-    const fetchKbStatus = async () => {
-      try {
-        const res = await fetch('/api/rag/status', {
-          credentials: 'include',
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setKbStatus({
-            documents: data.knowledge_base.documents,
-            chunks: data.knowledge_base.chunks
-          });
-        }
-      } catch (err) {
-        console.warn('Failed to fetch KB status:', err);
-      }
-    };
-
-    fetchKbStatus();
-    // Refresh status every 5 seconds
-    const interval = setInterval(fetchKbStatus, 5000);
+    void refreshKbStatus();
+    // Refresh status every 5 seconds — agent-scoped when an agent is
+    // loaded, so a file deleted in Your Files disappears here too.
+    const interval = setInterval(() => void refreshKbStatus(), 5000);
     return () => clearInterval(interval);
-  }, [isGuestRun]);
+  }, [isGuestRun, refreshKbStatus]);
 
   /**
    * Every execution is written to the run history so Monitoring & Control has
@@ -645,6 +454,9 @@ function TestingSandboxInner() {
     );
     const history = toHistoryPayload(capHistory(historyTurns, 10));
 
+    // No topK in any sandbox request below: the server resolves the
+    // saved workspace default (Settings → file pieces), then 3. A
+    // hardcoded topK here silently overrode that saved choice.
     // Trace lines are appended only after their step actually runs — the
     // old code logged Node 1/2 before the fetch started, so a failed run
     // still read as half-executed.
@@ -655,7 +467,7 @@ function TestingSandboxInner() {
         const execRes = await fetch('/api/execute', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agentId, input: question, topK: 3, history }),
+          body: JSON.stringify({ agentId, input: question, history, test: true, ...(filesDetached ? { filesDetached: true } : {}) }),
           credentials: 'include',
         })
         const elapsedMs = nowMs() - startedAt
@@ -704,12 +516,14 @@ function TestingSandboxInner() {
         // H17: no client-side record — POST /api/execute already wrote the
         // one `workflow_runs` row for this run on the server, so the run is
         // already in past runs.
+        setRecorded((count) => count + 1)
         setLogs((prev) => [...prev, { type: 'sys', text: `Saved in past runs (${elapsedMs} ms).`, time: stamp() }])
       } catch (err) {
         const elapsedMs = nowMs() - startedAt
         const reason = err instanceof Error ? err.message : 'network failure'
         setIsTyping(false)
         setEngine(null)
+        setChatHistory((prev) => [...prev, { role: 'assistant', text: 'Connection error — your message did not reach the agent. Please try again.' }])
         setLogs((prev) => [...prev, { type: 'exec', text: `[ERROR] Network failure after ${elapsedMs} ms: ${reason}`, time: stamp() }])
         // H17: a failed fetch never reached the server, so no execution
         // happened and no row is recorded.
@@ -728,7 +542,7 @@ function TestingSandboxInner() {
         const execRes = await fetch('/api/execute', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workflow: guestWorkflow.workflow, input: question, topK: 3 }),
+          body: JSON.stringify({ workflow: guestWorkflow.workflow, input: question }),
           credentials: 'include',
         })
         const elapsedMs = nowMs() - startedAt
@@ -768,6 +582,7 @@ function TestingSandboxInner() {
         const reason = err instanceof Error ? err.message : 'network failure'
         setIsTyping(false)
         setEngine(null)
+        setChatHistory((prev) => [...prev, { role: 'assistant', text: 'Connection error — your message did not reach the agent. Please try again.' }])
         setLogs((prev) => [...prev, { type: 'exec', text: `[ERROR] Network failure after ${elapsedMs} ms: ${reason}`, time: stamp() }])
       }
       return
@@ -780,7 +595,7 @@ function TestingSandboxInner() {
       const chatRes = await fetch("/api/rag/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, topK: 3, ...(filesDetached ? { documentIds: [] } : {}) }),
+        body: JSON.stringify({ question, ...(filesDetached ? { documentIds: [] } : {}) }),
         credentials: "include",
       });
 
@@ -974,19 +789,6 @@ function TestingSandboxInner() {
     setEngine(null);
     setSaveStatus("idle");
     setSaveError(null);
-    // A chat reset hides this chat's view so a fresh chat can start —
-    // the picks and the task stay, so Start is one tap away. The run
-    // itself is not cancelled and is not deleted: it persists on the
-    // server under its run id (shown above the transcript while it
-    // runs) and stays findable in past runs.
-    setChatRunId(null);
-    setChatStatus(null);
-    setChatFinalText("");
-    setChatFailureReason("");
-    setChatLlmCalls(null);
-    setChatInitialMessages([]);
-    setChatTurns(0);
-    setChatError(null);
     // Start over (S6): a fresh conversation — turns, asked questions and
     // suggestions are cleared, and the opening call runs again for the
     // new conversation (conversationId bump re-runs the opening effect).
@@ -1004,8 +806,8 @@ function TestingSandboxInner() {
 
   return (
     <BuilderLayout
-      title={chatMode ? "Chat between agents" : `Try it out: ${displayName}`}
-      subtitle={chatMode ? "Two of your agents talk it through, turn by turn." : "Send a message and watch each step run, one by one."}
+      title={`Try it out: ${displayName}`}
+      subtitle="Send a message and watch each step run, one by one. If this agent asks another of your agents, the record shows who was asked and what they answered."
       onRun={handleRerun}
       runLabel="Run again"
       isRunning={isTyping}
@@ -1039,9 +841,6 @@ function TestingSandboxInner() {
               </Link>
             </div>
             <div className="flex items-center gap-1">
-              <Button variant="ghost" size="sm" onClick={() => setChatMode((mode) => !mode)} className="h-7 text-[10px] font-semibold text-muted hover:text-accent">
-                {chatMode ? "Back to one agent" : "Chat between agents"}
-              </Button>
               <Button variant="ghost" size="sm" onClick={handleReset} className="h-7 text-[10px] font-semibold text-muted hover:text-accent">
                 <RefreshCw className="h-3 w-3 mr-1" />
                 Start over
@@ -1049,10 +848,6 @@ function TestingSandboxInner() {
             </div>
           </div>
 
-          {/* Single-agent chat. Hidden in chat mode — the chat panel
-              below takes this column instead. Nothing here changed. */}
-          {!chatMode && (
-          <>
           {/* Messages feed */}
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             {chatHistory.map((msg, i) => (
@@ -1064,6 +859,9 @@ function TestingSandboxInner() {
                       : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
                   }`}
                 >
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                    {msg.role === "user" ? "You" : displayName}
+                  </div>
                   {msg.text}
                   {/* Sources (D5): only under answers the server returned
                       document names for — each name once, in order.
@@ -1105,7 +903,7 @@ function TestingSandboxInner() {
           )}
           {visibleSuggestions.length > 0 && (
             <div className="px-4 pb-3 bg-[var(--surface-2)]">
-              <div className="text-[11px] font-semibold text-muted pb-2">Suggested questions</div>
+              <div className="text-[11px] font-semibold text-muted pb-2">Suggested questions for {displayName}</div>
               <div className="flex flex-wrap gap-2">
                 {visibleSuggestions.map((question) => (
                   <button
@@ -1126,161 +924,16 @@ function TestingSandboxInner() {
           <form onSubmit={handleSend} className="p-4 border-t border-[var(--border)] bg-[var(--surface)] flex gap-2">
             <input
               type="text"
-              placeholder="Type a message to try it out…"
+              placeholder={`Message ${displayName}…`}
               className="input flex-1 px-3.5 py-2 text-xs"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               disabled={isTyping}
             />
-            <Button type="submit" size="sm" disabled={isTyping}>
+            <Button type="submit" size="sm" disabled={isTyping} aria-label="Send message">
               <Send className="icon-xs" />
             </Button>
           </form>
-          </>
-          )}
-
-          {/* Chat between agents (Lane F, C4/C7). The two-agent picker,
-              the task, the quota warning, Start, the running counters
-              and the end state. The live transcript itself renders in
-              the right-hand panel, in the same TeamConversation as a
-              linked run — no second transcript component. */}
-          {chatMode && (
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            <div>
-              <h3 className="font-bold text-[var(--text)] text-sm">Chat between agents</h3>
-              <p className="text-xs text-muted mt-1 leading-relaxed">
-                Pick two of your agents and a task. They talk it through turn by
-                turn — up to {AGENT_CHAT_TURN_CAP} turns in {AGENT_CHAT_TIME_BUDGET_MINUTES} minutes — and the
-                conversation appears on the right as it happens.
-              </p>
-            </div>
-
-            {chatAgentsLoading ? (
-              <p className="text-xs text-muted">Loading your agents…</p>
-            ) : chatAgents.length < 2 ? (
-              <div className="notice notice-danger" role="alert">
-                You need at least two agents to start a chat between agents — make another agent first.
-                <div className="mt-2">
-                  <Link href="/dashboard/agents" className="font-semibold underline">
-                    Make an agent
-                  </Link>
-                </div>
-              </div>
-            ) : (
-              <>
-                <div className="space-y-2">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">
-                    First agent
-                  </label>
-                  <select
-                    className="select w-full text-xs"
-                    value={agentAId}
-                    onChange={(e) => setAgentAId(e.target.value)}
-                    disabled={chatStarting || chatLive}
-                  >
-                    <option value="">Pick an agent…</option>
-                    {chatAgents.map((a) => (
-                      <option key={a._id} value={a._id}>
-                        {a.name} ({a.role || "general"})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">
-                    Second agent
-                  </label>
-                  <select
-                    className="select w-full text-xs"
-                    value={agentBId}
-                    onChange={(e) => setAgentBId(e.target.value)}
-                    disabled={chatStarting || chatLive}
-                  >
-                    <option value="">Pick an agent…</option>
-                    {chatAgents
-                      .filter((a) => a._id !== agentAId)
-                      .map((a) => (
-                        <option key={a._id} value={a._id}>
-                          {a.name} ({a.role || "general"})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-[10px] font-semibold text-muted uppercase tracking-wider">
-                    What should they talk about?
-                  </label>
-                  <textarea
-                    className="input w-full px-3.5 py-2 text-xs"
-                    rows={3}
-                    maxLength={8000}
-                    placeholder="e.g. Agree on a refund policy for late deliveries."
-                    value={chatTask}
-                    onChange={(e) => setChatTask(e.target.value)}
-                    disabled={chatStarting || chatLive}
-                  />
-                </div>
-
-                {!chatPick.ok && (
-                  <p className="text-[11px] text-muted">{chatPick.error}</p>
-                )}
-
-                {chatQuotaWarning && (
-                  <div className="notice" role="note">{chatQuotaWarning}</div>
-                )}
-
-                {chatError && (
-                  <div className="notice notice-danger" role="alert">{chatError}</div>
-                )}
-
-                <Button
-                  onClick={() => void startAgentChat()}
-                  isLoading={chatStarting}
-                  disabled={chatStarting || chatLive || !chatTask.trim() || !chatPick.ok}
-                  className="w-full"
-                >
-                  {chatStarting ? "Starting…" : "Start the chat"}
-                </Button>
-              </>
-            )}
-
-            {/* Running counters (C7) and the end state (C4). The turn
-                count comes from the transcript; the AI-call count is
-                the server's measured number when it reported one, else
-                the labelled floor — each turn needs at least one AI
-                call, and a whole-agent turn often needs several. */}
-            {chatRunId && (
-              <div className="space-y-3 pt-1">
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-muted" aria-live="polite">
-                  <span>Turn {chatTurns} of {AGENT_CHAT_TURN_CAP}</span>
-                  <span>AI calls: {chatLlmCalls !== null ? chatLlmCalls : `at least ${chatTurns}`}</span>
-                  <span>{chatLive ? "Live" : "Finished"}</span>
-                </div>
-                <p className="text-[10px] text-muted leading-relaxed">
-                  {chatLlmCalls !== null
-                    ? "AI calls counted from the chat's turns. The free plan allows 15 AI calls a minute."
-                    : "Each turn is at least one AI call; a whole-agent turn often needs several. The free plan allows 15 AI calls a minute."}
-                </p>
-                {chatEndText && (
-                  <div className="notice" role="status">{chatEndText}</div>
-                )}
-                {chatFinished && chatStatus === "completed" && chatFinalText && (
-                  <div>
-                    <div className="text-[10px] font-semibold text-muted uppercase tracking-wider mb-1">
-                      Final answer
-                    </div>
-                    <div className="rounded-sm border border-[var(--border)] bg-[var(--surface-2)] p-3 text-xs leading-relaxed break-words">
-                      {chatFinalText}
-                    </div>
-                  </div>
-                )}
-                <p className="font-mono text-[10px] text-muted break-all">Run {chatRunId}</p>
-              </div>
-            )}
-          </div>
-          )}
         </div>
 
         {/* Right step-by-step record panel */}
@@ -1305,25 +958,6 @@ function TestingSandboxInner() {
               </div>
             ))}
           </div>
-
-          {/* Team conversation for the linked run, same component as the
-              run view. Only when ?runId= was given — a plain sandbox run
-              has no persisted conversation to show — or while a chat
-              started on this page is running: its run id mounts the
-              same transcript, with the two chat agents for name/role
-              labels and the start reply's messages so it never flashes
-              empty. The key remounts it per run. */}
-          {(runId || chatRunId) && (
-            <div className="shrink-0 border-t border-[var(--border)] px-4 py-3 max-h-[45%] overflow-y-auto">
-              <TeamConversation
-                key={chatRunId || runId}
-                runId={(chatRunId || runId) as string}
-                runStatus={chatRunId ? (chatStatus ?? undefined) : undefined}
-                agents={chatRunId ? chatAgents : undefined}
-                initialMessages={chatRunId ? chatInitialMessages : undefined}
-              />
-            </div>
-          )}
 
           {/* Metrics summary */}
           <div className="p-4 border-t border-[var(--border)] bg-[var(--surface)] text-[10px] text-muted space-y-3">
@@ -1376,16 +1010,47 @@ function TestingSandboxInner() {
               ) : (
               <>
               <div className="flex items-center justify-between">
-                <span>Your files:</span>
+                <span>{agentId ? "This agent's files:" : "All your files:"}</span>
                 <span className="status-line">
-                  <span className={`lamp ${kbStatus && kbStatus.chunks > 0 ? "lamp-ok" : "lamp-soon"}`} />
-                  {kbStatus ? (kbStatus.chunks > 0 ? `Ready (${kbStatus.chunks} pieces)` : "No files yet") : "Loading…"}
+                  <span className={`lamp ${kbStatus && kbStatus.chunks > 0 && !filesDetached ? "lamp-ok" : "lamp-soon"}`} />
+                  {filesDetached
+                    ? "Detached from this test"
+                    : kbStatus
+                      ? kbStatus.chunks > 0
+                        ? `Ready (${kbStatus.chunks} pieces)`
+                        : agentId
+                          ? "No files selected for this agent"
+                          : "No files yet"
+                      : kbError
+                        ? "Could not be loaded"
+                        : "Loading…"}
                 </span>
               </div>
               <div className="flex items-center justify-between">
                 <span>Files:</span>
-                <span className="font-mono font-bold text-[var(--text)]">{kbStatus?.documents || 0}</span>
+                <span className="font-mono font-bold text-[var(--text)]">{kbStatus ? kbStatus.documents : "—"}</span>
               </div>
+              {agentId && agentFiles && (
+                agentFiles.files.length > 0 ? (
+                  <ul className="space-y-1">
+                    {agentFiles.files.map((file) => (
+                      <li key={file.id} className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="truncate text-[var(--text)]">{file.name}</span>
+                        <span className="shrink-0 text-muted">{file.chunks} pieces</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-[10px] leading-relaxed text-muted">
+                    This agent reads no files. Add one below and it will be selected for this agent only.
+                  </p>
+                )
+              )}
+              {agentId && agentFiles?.scope === 'all' && (
+                <p className="text-[10px] leading-relaxed text-muted">
+                  This agent's file step is set to All your files, so it can read every file above.
+                </p>
+              )}
               
               {/* Upload / Clear — drop a file onto this area, or tap it to
                   browse. Same handleKbUpload as the old Upload button. */}
@@ -1410,14 +1075,14 @@ function TestingSandboxInner() {
                 )}
                 {filesDetached && (
                   <button
-                    onClick={() => setFilesDetached(false)}
+                    onClick={() => setDetached(false)}
                     className="btn w-full"
                   >
                     Use my files in this test again
                   </button>
                 )}
                 <p className="text-[10px] leading-relaxed text-muted">
-                  Removing files here only detaches them from this test. To delete a file for good, use Your Files.
+                  Removing files here only detaches them from this test — answers and suggested questions then use no files. To delete a file for good, use Your Files.
                 </p>
                 {kbUploadMessage && (
                   <div className={kbUploadMessage.startsWith('✓') ? 'notice' : 'notice-danger'}>

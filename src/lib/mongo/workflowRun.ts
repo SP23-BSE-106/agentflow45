@@ -82,6 +82,8 @@ export type StoredStep = {
     agentId: string
     agentName: string
     runId: string
+    /** Exact question forwarded to the asked agent (owner trace only). */
+    question?: string
   }
 }
 
@@ -240,7 +242,8 @@ export function toStoredSteps(
       const agentName = scrubStepText(a.agentName, secrets).slice(0, 120).trim()
       const runId = scrubStepText(a.runId, secrets).trim()
       if (agentId && agentName && runId) {
-        stored.askedAgent = { agentId, agentName, runId }
+        const question = scrubStepText(a.question, secrets).slice(0, 500).trim()
+        stored.askedAgent = { agentId, agentName, runId, ...(question ? { question } : {}) }
       }
     }
     return stored

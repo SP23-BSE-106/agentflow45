@@ -26,6 +26,8 @@ import { itemFromJson } from '@/lib/nodes/items'
 import { getIntegration } from '@/lib/integrations/registry'
 import { IntegrationError } from '@/lib/integrations/errors'
 import { getDefaultTransport } from '@/lib/integrations/transport'
+import { credentialMeta } from '@/lib/credentials/store'
+import { SHARED_GOOGLE_TYPE, providerDisplayName, uniqueProviderForType } from '@/lib/credentials/providerMap'
 import { buildItemScope } from '../executors/context'
 import type { NodeExecutor } from '../executors/context'
 
@@ -57,16 +59,64 @@ export function makeIntegrationExecutor(providerId: string): NodeExecutor {
         ? (config.credentials as Record<string, string>)
         : {}
     const credentialId = refs[adapter.credentialType]
-    if (!credentialId) {
-      throw new IntegrationError(
-        providerId,
-        'auth',
-        `${adapter.displayName} node needs a saved ${adapter.credentialType} credential (config.credentials.${adapter.credentialType}).`,
-      )
+    let fields: Record<string, unknown> | undefined
+    if (credentialId) {
+      fields = ctx.credentials?.get(credentialId)
+      if (!fields) {
+        throw new IntegrationError(providerId, 'auth', `${adapter.displayName} node: credential "${credentialId}" was not resolved (missing, another user's, or undecryptable).`)
+      }
+    } else {
+      // Runtime auto-resolve: no credential picked on the node, but the
+      // loader supplied this app's connected row (provider metadata
+      // attached). Exactly one such row may serve; ambiguity fails.
+      const candidates = [...(ctx.credentials?.values() ?? [])].filter((entry) => {
+        const meta = credentialMeta(entry)
+        if (!meta || meta.detached || meta.credentialType !== adapter.credentialType) return false
+        if (adapter.credentialType === SHARED_GOOGLE_TYPE) return true
+        if (meta.providerId === providerId) return true
+        // Unique-type legacy row: it can only belong to this app.
+        return !meta.providerId && uniqueProviderForType(adapter.credentialType) === providerId
+      })
+      if (candidates.length === 1) fields = candidates[0]
+      if (!fields) {
+        throw new IntegrationError(
+          providerId,
+          'auth',
+          `${adapter.displayName} node needs a saved ${adapter.credentialType} credential (config.credentials.${adapter.credentialType}), or connect ${adapter.displayName} on the Connect an app page so its saved connection is used automatically.`,
+        )
+      }
     }
-    const fields = ctx.credentials?.get(credentialId)
-    if (!fields) {
-      throw new IntegrationError(providerId, 'auth', `${adapter.displayName} node: credential "${credentialId}" was not resolved (missing, another user's, or undecryptable).`)
+    // Refuse a credential that belongs to a different app BEFORE any
+    // request: app A's token must never be sent to app B. A provider-less
+    // legacy row explicitly picked on this node is the user's own link
+    // and is allowed; a detached (disconnected) row never runs.
+    const meta = credentialMeta(fields)
+    if (meta) {
+      if (meta.credentialType !== adapter.credentialType) {
+        throw new IntegrationError(
+          providerId,
+          'auth',
+          `${adapter.displayName} node: the picked credential is a ${meta.credentialType} credential, not a ${adapter.credentialType} credential. Pick the ${adapter.displayName} sign-in instead.`,
+        )
+      }
+      if (meta.detached) {
+        throw new IntegrationError(
+          providerId,
+          'auth',
+          `${adapter.displayName} is disconnected, so this step cannot run. Reconnect it on the Connect an app page.`,
+        )
+      }
+      if (
+        meta.providerId &&
+        meta.providerId !== providerId &&
+        adapter.credentialType !== SHARED_GOOGLE_TYPE
+      ) {
+        throw new IntegrationError(
+          providerId,
+          'auth',
+          `${adapter.displayName} node: the picked credential belongs to ${providerDisplayName(meta.providerId)}, not ${adapter.displayName}. It was not sent. Pick the ${adapter.displayName} sign-in instead.`,
+        )
+      }
     }
     const rawParameters =
       config.parameters && typeof config.parameters === 'object' && !Array.isArray(config.parameters)

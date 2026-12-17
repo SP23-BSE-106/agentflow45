@@ -1,25 +1,17 @@
 /**
  * Credential cases (Lane H): encrypted storage, never-plaintext,
- * list without secrets, delete, and a test that really checks.
+ * list without secrets, and delete. (The old testCredential helper
+ * was removed: it reported ok for any reachable URL.)
  */
 'use strict'
 
-const http = require('node:http')
 const { test, assert, dbFake } = require('../harness.cjs')
 const {
   saveCredential,
   getCredential,
   listCredentials,
   deleteCredential,
-  testCredential,
 } = require('@/lib/credentials/store')
-
-function startServer(handler) {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler)
-    server.listen(0, '127.0.0.1', () => resolve(server))
-  })
-}
 
 test('save + get round-trips fields through AES-256-GCM', async () => {
   const id = await saveCredential('user-a', 'httpBasicAuth', 'My API', {
@@ -76,39 +68,4 @@ test('deleteCredential removes the record and returns true, then false', async (
   assert.strictEqual(await getCredential('user-a', id), null)
   assert.strictEqual(await deleteCredential('user-a', id), false)
   assert.strictEqual(await deleteCredential('user-b', id), false)
-})
-
-test('testCredential fails honestly when required fields are missing', async () => {
-  const result = await testCredential('httpBasicAuth', { username: 'alice' })
-  assert.strictEqual(result.ok, false)
-  assert.match(result.message, /password/)
-})
-
-test('testCredential reaches a real base URL and reports it', async () => {
-  const server = await startServer((_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end('{"ok":true}')
-  })
-  try {
-    const { port } = server.address()
-    const result = await testCredential('oAuth2Api', {
-      clientId: 'id',
-      clientSecret: 'secret',
-      baseUrl: `http://127.0.0.1:${port}/health`,
-    })
-    assert.strictEqual(result.ok, true)
-    assert.match(result.message, /Reached/)
-  } finally {
-    server.close()
-  }
-})
-
-test('testCredential fails honestly when the base URL cannot be reached', async () => {
-  const result = await testCredential('oAuth2Api', {
-    clientId: 'id',
-    clientSecret: 'secret',
-    baseUrl: 'http://127.0.0.1:9/unreachable',
-  })
-  assert.strictEqual(result.ok, false)
-  assert.match(result.message, /Could not reach/)
 })

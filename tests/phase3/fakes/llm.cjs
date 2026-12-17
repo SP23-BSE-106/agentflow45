@@ -11,6 +11,7 @@ let calls = []
 let cannedText = 'TEST-LLM-ANSWER'
 let cannedOk = true
 let textQueue = []
+let responder = null
 
 async function chatCompletion(options) {
   // Merge-time fidelity (FFU B-M1): the real module prefers a non-empty
@@ -34,7 +35,17 @@ async function chatCompletion(options) {
       failures: [{ provider: 'test-provider', message: 'API key is not configured.' }],
     }
   }
-  const text = textQueue.length > 0 ? textQueue.shift() : cannedText
+  // Prompt-based responder (agent-call-spec): a case can answer by
+  // inspecting the actual system/prompt each node sent, so multi-agent
+  // runs prove what each agent was really asked. Returning null/undefined
+  // falls through to the queue/canned text exactly as before.
+  const responded = responder ? responder({ ...options, agentKey: effectiveKey }) : null
+  const text =
+    responded !== null && responded !== undefined
+      ? responded
+      : textQueue.length > 0
+        ? textQueue.shift()
+        : cannedText
   return { ok: true, text, model: 'test-model', provider: 'test-provider' }
 }
 
@@ -62,6 +73,10 @@ function __setTextQueue(texts) {
   textQueue = [...texts]
 }
 
+function __setResponder(fn) {
+  responder = fn
+}
+
 function __setOk(ok) {
   cannedOk = ok
 }
@@ -71,6 +86,7 @@ function __reset() {
   cannedText = 'TEST-LLM-ANSWER'
   cannedOk = true
   textQueue = []
+  responder = null
 }
 
 // The always-on critic (R1) evaluates every generated content node's
@@ -87,4 +103,24 @@ function isCriticCall(call) {
 // humanise a test failure read it (llm-test, test-key).
 const PER_PROVIDER_TIMEOUT_MS = 12000
 
-module.exports = { chatCompletion, inferenceEndpoints, hasInferenceProvider, PER_PROVIDER_TIMEOUT_MS, __calls, __setText, __setTextQueue, __setOk, __reset, isCriticCall }
+// Faithful copy of the real deadKeyId (src/lib/llm.ts): itemExecutor
+// imports it to pick the critic's fallback key out of the run's list.
+// Without this export the critic block threw a TypeError that its
+// advisory catch swallowed, so resumed/keyed runs silently skipped
+// critic evaluation in tests (ffu-resume A-M1).
+function deadKeyId(key) {
+  let h1 = 0xdeadbeef
+  let h2 = 0x41c6ce57
+  const material = key.key ?? ''
+  for (let i = 0; i < material.length; i++) {
+    const ch = material.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  const hash = (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+  return `${key.provider.trim().toLowerCase()}:${hash}`
+}
+
+module.exports = { chatCompletion, inferenceEndpoints, hasInferenceProvider, PER_PROVIDER_TIMEOUT_MS, deadKeyId, __calls, __setText, __setTextQueue, __setResponder, __setOk, __reset, isCriticCall }

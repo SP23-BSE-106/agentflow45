@@ -12,6 +12,8 @@ import { NextRequest, NextResponse } from 'next/server'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse } from '@/lib/auth/session'
+import { errorResponse, logError } from '@/lib/api/errors'
 import { markStaleRunsCrashed } from '@/lib/execution/statuses'
 import { getWaitingExecution } from '@/lib/execution/waitStore'
 import { resumeWaitingExecution, PausedResumeError } from '@/lib/execution/resume'
@@ -25,8 +27,9 @@ export async function executionsListGet() {
     let userId: string
     try {
       userId = (await verifyJwtSession(token)).sub
-    } catch {
-      return NextResponse.json({ error: 'Not logged in' }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: 'Not logged in' }, { status: 401 })
     }
 
     try {
@@ -58,8 +61,9 @@ export async function executionsListGet() {
       })),
     })
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Failed to list executions.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    // Never echo the raw error (merge round).
+    logError('executions list', error)
+    return errorResponse(error, 'Failed to list executions. Try again.')
   }
 }
 
@@ -73,8 +77,9 @@ export async function executionsResumePost(
     let userId: string
     try {
       userId = (await verifyJwtSession(token)).sub
-    } catch {
-      return NextResponse.json({ error: 'Not logged in' }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: 'Not logged in' }, { status: 401 })
     }
 
     const waiting = await getWaitingExecution(id)
@@ -94,10 +99,25 @@ export async function executionsResumePost(
     }
 
     const body = await request.json().catch(() => null)
-    const resumeItems =
-      body && Array.isArray((body as Record<string, unknown>).items)
-        ? ((body as Record<string, unknown>).items as WorkflowItem[])
-        : undefined
+    let resumeItems: WorkflowItem[] | undefined
+    if (body && (body as Record<string, unknown>).items !== undefined) {
+      const rawItems = (body as Record<string, unknown>).items
+      if (
+        !Array.isArray(rawItems) ||
+        rawItems.some(
+          (item) =>
+            !item || typeof item !== 'object' ||
+            !(item as Record<string, unknown>).json ||
+            typeof (item as Record<string, unknown>).json !== 'object',
+        )
+      ) {
+        return NextResponse.json(
+          { error: 'items must be a list of { json: { ... } } objects.' },
+          { status: 400 },
+        )
+      }
+      resumeItems = rawItems as WorkflowItem[]
+    }
 
     const result = await resumeWaitingExecution(waiting, resumeItems)
 
@@ -114,7 +134,14 @@ export async function executionsResumePost(
     if (error instanceof PausedResumeError) {
       return NextResponse.json({ error: PAUSED_MESSAGE }, { status: 403 })
     }
-    const message = error instanceof Error ? error.message : 'Resume failed.'
-    return NextResponse.json({ error: message }, { status: 500 })
+    if ((error as { status?: number }).status === 409) {
+      // Deliberate conflict refusal with a plain message — safe to echo.
+      return NextResponse.json(
+        { error: error instanceof Error ? error.message : 'Already resumed.' },
+        { status: 409 },
+      )
+    }
+    logError('executions resume', error)
+    return errorResponse(error, 'Resume failed. Try again.')
   }
 }

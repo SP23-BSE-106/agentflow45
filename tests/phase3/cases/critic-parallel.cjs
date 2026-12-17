@@ -313,12 +313,12 @@ test('critic-parallel (b): a transient provider failure retries and then succeed
   await seedStoredKey()
   const agentId = await seedAgent(simpleGraph(), { llmProvider: 'google' })
   // Node attempt: 503 + the provider chain's own internal 503 retry
-  // → the node fails → the parallel retry loop retries once (the
-  // revision prompt, no node name) → the answer → the critic verdict.
+  // → the node fails → recovery RE-EXECUTES the node (same prompt,
+  // connected-agents honesty fix) → the answer → the critic verdict.
   const stub = stubFetch([
     [isCritic, [() => okResponse(passingEvaluationJson())]],
-    [isNode('AI step'), [() => errorResponse(503, 'The model is overloaded'), () => errorResponse(503, 'The model is overloaded')]],
-    [() => true, [() => okResponse('RETRIED-ANSWER')]],
+    [isNode('AI step'), [() => errorResponse(503, 'The model is overloaded'), () => errorResponse(503, 'The model is overloaded'), () => okResponse('RETRIED-ANSWER')]],
+    [() => true, [new Error('fetch stub: unexpected non-node, non-critic call')]],
   ])
   const result = await orchestrate({
     agentId: agentId.toHexString(),
@@ -362,8 +362,8 @@ test('critic-parallel (d): a retried output is re-evaluated', async () => {
   const agentId = await seedAgent(simpleGraph(), { llmProvider: 'google' })
   const stub = stubFetch([
     [isCritic, [() => okResponse(passingEvaluationJson())]],
-    [isNode('AI step'), [() => errorResponse(503, 'The model is overloaded'), () => errorResponse(503, 'The model is overloaded')]],
-    [() => true, [() => okResponse('RETRIED-ANSWER-D')]],
+    [isNode('AI step'), [() => errorResponse(503, 'The model is overloaded'), () => errorResponse(503, 'The model is overloaded'), () => okResponse('RETRIED-ANSWER-D')]],
+    [() => true, [new Error('fetch stub: unexpected non-node, non-critic call')]],
   ])
   const result = await orchestrate({
     agentId: agentId.toHexString(),

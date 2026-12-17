@@ -219,3 +219,35 @@ export function describeError(error: unknown): PlainError {
 export function plainErrorMessage(error: unknown): string {
   return describeError(error).message;
 }
+
+/**
+ * Stale-build recovery: after a new deploy, a phone holding old HTML
+ * asks for JS chunks that no longer exist (ChunkLoadError) and lands
+ * on "Something went wrong" forever. One automatic reload fetches the
+ * fresh build; a sessionStorage guard stops reload loops if the new
+ * build is genuinely broken.
+ */
+export function isChunkLoadError(error: unknown): boolean {
+  const name = error instanceof Error ? error.name : "";
+  const message = messageOf(error);
+  return (
+    name === "ChunkLoadError" ||
+    /loading chunk [\w-]+ failed/i.test(message) ||
+    /failed to fetch dynamically imported module/i.test(message) ||
+    /importing a module script failed/i.test(message)
+  );
+}
+
+export function reloadOnceForStaleChunk(error: unknown): boolean {
+  if (typeof window === "undefined" || !isChunkLoadError(error)) return false;
+  try {
+    const key = "agentflow:chunk-reload";
+    const last = Number(window.sessionStorage.getItem(key) || 0);
+    if (Date.now() - last < 60_000) return false;
+    window.sessionStorage.setItem(key, String(Date.now()));
+  } catch {
+    /* storage unavailable: still reload once per error mount */
+  }
+  window.location.reload();
+  return true;
+}

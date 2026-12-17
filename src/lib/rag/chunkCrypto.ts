@@ -59,10 +59,16 @@ export const STOPWORDS = new Set([
 
 /** Distinct lowercase tokens, length >= 2, stopwords removed. */
 export function tokenize(text: string): string[] {
+  // Unicode letters/numbers, not just [a-z0-9]: the ASCII-only split
+  // dropped Urdu/Arabic words entirely (hashChunkTokens returned [] for
+  // an Urdu chunk, so the keyword leg could never match it) and shredded
+  // accented words ("café" -> "caf", "naïve" -> "na" + "ve"). ASCII
+  // tokenisation is unchanged, so existing tokenHashes stay valid for
+  // ASCII text; reindex recomputes tokenHashes for the rest.
   return [...new Set(
     String(text || '')
       .toLowerCase()
-      .split(/[^a-z0-9]+/)
+      .split(/[^\p{L}\p{N}]+/u)
       .filter((token) => token.length >= 2 && !STOPWORDS.has(token)),
   )]
 }
@@ -118,7 +124,14 @@ const decryptCache = new Map<string, string>()
 export function decryptChunkText(value: string): string {
   if (!isEncryptedText(value)) return value
   const cached = decryptCache.get(value)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) {
+    // Refresh recency: without this the "LRU" was plain FIFO and a hot
+    // chunk decrypted on every query could be evicted while cold
+    // entries survived, re-paying the scrypt cost each time.
+    decryptCache.delete(value)
+    decryptCache.set(value, cached)
+    return cached
+  }
   const plaintext = decrypt(value)
   if (decryptCache.size >= DECRYPT_CACHE_MAX) {
     const oldest = decryptCache.keys().next().value

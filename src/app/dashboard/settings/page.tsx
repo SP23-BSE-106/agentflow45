@@ -9,6 +9,7 @@ import { loadByokKey, maskedByokKey } from "@/lib/byok";
 import { ProviderKeyField } from "@/components/byok/ProviderKeyField";
 import { statusLampFor } from "@/components/ui/statusLamp";
 import { useCopyToClipboard } from "@/lib/clipboard";
+import { ACCENT_CHOICES, applyAccent, resolveAccent } from "@/lib/appearance";
 
 type SystemInfo = {
   environment: string;
@@ -83,7 +84,7 @@ function SystemDetails({ system }: { system: SystemInfo }) {
           {isProduction ? "Live" : system.environment}
         </span>
       </MetaRow>
-      <MetaRow label="Location">{system.region || "On this computer"}</MetaRow>
+      <MetaRow label="Location">{system.region || "Not reported by this deployment"}</MetaRow>
       <MetaRow label="Software">{system.runtime}</MetaRow>
       <MetaRow label="Web address">
         <a href={system.appUrl} className="text-[var(--accent)] hover:underline font-mono text-[11px] break-all">
@@ -129,7 +130,7 @@ function SystemDetails({ system }: { system: SystemInfo }) {
 
 export default function SettingsPage() {
   // Personal API Keys
-  const [personalKeys, setPersonalKeys] = React.useState<PersonalKey[]>([]);
+  const [personalKeys, setPersonalKeys] = React.useState<PersonalKey[] | null>(null);
   const { copied, copy, error: copyError } = useCopyToClipboard();
   const [newKey, setNewKey] = React.useState<{ key: string; name: string } | null>(null);
   const [keyName, setKeyName] = React.useState("");
@@ -177,12 +178,6 @@ export default function SettingsPage() {
     }
   }, []);
 
-  // Notification Preferences
-  const [emailNotifications, setEmailNotifications] = React.useState(false);
-  const [inAppNotifications, setInAppNotifications] = React.useState(false);
-  const [isUpdatingPrefs, setIsUpdatingPrefs] = React.useState(false);
-  const [prefsMessage, setPrefsMessage] = React.useState("");
-
   // System status
   const [system, setSystem] = React.useState<SystemInfo | null>(null);
   const [systemLoading, setSystemLoading] = React.useState(true);
@@ -194,26 +189,23 @@ export default function SettingsPage() {
     defaults?: { topK?: number };
   } | null>(null);
   const [workspaceSaving, setWorkspaceSaving] = React.useState(false);
+  const [workspaceError, setWorkspaceError] = React.useState("");
 
   React.useEffect(() => {
     const fetchSettings = async () => {
-      const [keysRes, profileRes, systemRes, workspaceRes] = await Promise.all([
+      const [keysRes, systemRes, workspaceRes] = await Promise.all([
         fetch("/api/settings/api-keys").then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch("/api/auth/profile").then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch("/api/settings/system").then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch("/api/settings/workspace").then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (keysRes?.keys) setPersonalKeys(keysRes.keys);
-
-      if (profileRes?.user?.preferences) {
-        setEmailNotifications(Boolean(profileRes.user.preferences.emailNotifications));
-        setInAppNotifications(Boolean(profileRes.user.preferences.inAppNotifications));
-      }
+      else setKeyError("Your app passwords could not be loaded. Refresh the page to try again.");
 
       if (systemRes?.system) setSystem(systemRes.system);
       else setSystemError("System status is unavailable.");
       if (workspaceRes?.settings) setWorkspace(workspaceRes.settings);
+      else setWorkspaceError("Your saved workspace choices could not be loaded, so the choices below may not match what is saved. Refresh the page before changing them.");
       setSystemLoading(false);
     };
     fetchSettings();
@@ -237,11 +229,20 @@ export default function SettingsPage() {
         const baseUrls = data && typeof data.baseUrls === "object" && data.baseUrls !== null ? data.baseUrls : {};
         setSavedByokModels(models);
         setSavedByokBaseUrls(baseUrls);
-        // Prefill the picker for the provider shown on mount
-        // ("openrouter", the useState initial above — not the state
-        // variable, so this once-on-mount effect stays dependency-free).
-        if (typeof models["openrouter"] === "string") setByokModel(models["openrouter"]);
-        if (typeof baseUrls["openrouter"] === "string") setByokBaseUrl(baseUrls["openrouter"]);
+        // Restore the service the user actually saved (most recent
+        // first from GET /api/keys), with its model and base URL.
+        // Reopening on a hardcoded default provider is the Dec-12 bug:
+        // the form looked empty/wrong and a re-save could wipe the
+        // saved model.
+        const providers = Array.isArray(data?.providers)
+          ? data.providers.filter((id: unknown): id is string => typeof id === "string")
+          : [];
+        const restored = providers.find((id: string) => getProviderPreset(id));
+        if (restored) {
+          setByokProvider(restored);
+          setByokModel(typeof models[restored] === "string" ? models[restored] : "");
+          setByokBaseUrl(typeof baseUrls[restored] === "string" ? baseUrls[restored] : "");
+        }
       })
       .catch(() => undefined);
   }, [fetchConnections]);
@@ -267,6 +268,11 @@ export default function SettingsPage() {
       if (!res.ok) throw new Error(data.error || "Failed to save that key");
       setByokKey("");
       setByokMessage("Saved.");
+      // Keep the in-page record in step: switching provider away and
+      // back must show the model just saved, or a re-save would send
+      // an empty model and wipe it on the server.
+      setSavedByokModels((prev) => ({ ...prev, [byokProvider]: byokModel.trim() }));
+      setSavedByokBaseUrls((prev) => ({ ...prev, [byokProvider]: byokBaseUrl.trim() }));
       await fetchConnections();
     } catch (err) {
       setByokError(err instanceof Error ? err.message : "Failed to save that key");
@@ -292,6 +298,9 @@ export default function SettingsPage() {
         throw new Error(data.error || "Failed to remove that key");
       }
       setByokMessage("Removed.");
+      setSavedByokModels((prev) => { const next = { ...prev }; delete next[id]; return next; });
+      setSavedByokBaseUrls((prev) => { const next = { ...prev }; delete next[id]; return next; });
+      if (byokProvider === id) { setByokModel(""); setByokBaseUrl(""); }
       await fetchConnections();
     } catch (err) {
       setByokError(err instanceof Error ? err.message : "Failed to remove that key");
@@ -377,7 +386,7 @@ export default function SettingsPage() {
 
       if (!res.ok) throw new Error(data.error || "Failed to make an app password");
 
-      setPersonalKeys((prev) => [data.keyRecord, ...prev]);
+      setPersonalKeys((prev) => [data.keyRecord, ...(prev ?? [])]);
       setNewKey({ key: data.key, name: data.keyRecord.name });
       setKeyName("");
     } catch (err) {
@@ -395,46 +404,15 @@ export default function SettingsPage() {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || "Failed to turn off that app password");
       }
-      setPersonalKeys((prev) => prev.filter((k) => k.id !== id));
+      setPersonalKeys((prev) => (prev ? prev.filter((k) => k.id !== id) : prev));
     } catch (err) {
       setKeyError(err instanceof Error ? err.message : "Failed to turn off that app password");
     }
   };
 
-  const handleTogglePreference = async (type: "email" | "inApp", val: boolean) => {
-    // The value before this tap, so a failed save can put the switch back.
-    const prev = type === "email" ? emailNotifications : inAppNotifications;
-    if (type === "email") setEmailNotifications(val);
-    else setInAppNotifications(val);
-
-    setIsUpdatingPrefs(true);
-    setPrefsMessage("");
-    try {
-      const prefs = {
-        emailNotifications: type === "email" ? val : emailNotifications,
-        inAppNotifications: type === "inApp" ? val : inAppNotifications,
-      };
-
-      const res = await fetch("/api/auth/profile", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "updateProfile", preferences: prefs }),
-      });
-      const data = await res.json().catch(() => ({}));
-
-      if (!res.ok || data.error) throw new Error(data.error || "Failed to save preferences");
-      setPrefsMessage("Saved.");
-    } catch (err) {
-      if (type === "email") setEmailNotifications(prev);
-      else setInAppNotifications(prev);
-      setPrefsMessage(err instanceof Error ? err.message : "Failed to save preferences");
-    } finally {
-      setIsUpdatingPrefs(false);
-    }
-  };
-
   const saveWorkspace = async (next: Record<string, unknown>) => {
     setWorkspaceSaving(true);
+    setWorkspaceError("");
     try {
       const res = await fetch('/api/settings/workspace', {
         method: 'POST',
@@ -444,8 +422,13 @@ export default function SettingsPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to save workspace settings');
       setWorkspace(data.settings || next);
+      window.dispatchEvent(new CustomEvent('agentflow:density', {
+        detail: (data.settings || next)?.appearance?.density,
+      }));
     } catch (err) {
-      console.error(err);
+      // Never silent: the control flips back to the saved value, so
+      // say why instead of leaving the user guessing.
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to save workspace settings");
     } finally {
       setWorkspaceSaving(false);
     }
@@ -458,54 +441,28 @@ export default function SettingsPage() {
           <h2 className="font-h1 font-bold text-[var(--text)]">Settings</h2>
           <p className="text-xs text-[var(--muted)]">Change how AgentFlow works for you. Everyday choices are at the top; the technical ones are under Advanced below.</p>
           <ol className="list-none space-y-1 p-0 pt-2 text-xs leading-relaxed text-[var(--muted)]" aria-label="Start here">
-            <li className="flex gap-2"><span className="font-bold text-[var(--accent)]">1.</span><span>Turn notifications on or off, below.</span></li>
+            <li className="flex gap-2"><span className="font-bold text-[var(--accent)]">1.</span><span>Add your AI keys below, so your agents can use those AI services.</span></li>
             <li className="flex gap-2"><span className="font-bold text-[var(--accent)]">2.</span><span>Make an app password if another app needs to talk to AgentFlow for you.</span></li>
-            <li className="flex gap-2"><span className="font-bold text-[var(--accent)]">3.</span><span>Add your AI keys, so your agents can use those AI services.</span></li>
+            <li className="flex gap-2"><span className="font-bold text-[var(--accent)]">3.</span><span>Adjust spacing and file-reading choices under &ldquo;Who can do what&rdquo;.</span></li>
             <li className="flex gap-2"><span className="font-bold text-[var(--accent)]">4.</span><span>Anything under Advanced is optional — most people never need it.</span></li>
           </ol>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
           <div className="lg:col-span-2 space-y-6 min-w-0">
-            {/* Notification Preferences */}
+            {/* Notifications: no sender exists yet, so no fake toggles.
+                The old switches saved a preference nothing ever read. */}
             <div className="panel">
               <PanelHeader
                 icon={<Bell className="icon-lg" />}
                 title="Notifications"
                 subtitle="How you hear about what happens."
               />
-
-              <div className="space-y-4">
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={emailNotifications}
-                    onChange={(e) => handleTogglePreference("email", e.target.checked)}
-                    disabled={isUpdatingPrefs}
-                    className="w-4 h-4 accent-[var(--accent)]"
-                  />
-                  <span>
-                    <span className="block text-sm font-medium text-[var(--text)]">Email notifications</span>
-                    <span className="block text-xs text-[var(--muted)]">Receive important updates via email.</span>
-                  </span>
-                </label>
-
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={inAppNotifications}
-                    onChange={(e) => handleTogglePreference("inApp", e.target.checked)}
-                    disabled={isUpdatingPrefs}
-                    className="w-4 h-4 accent-[var(--accent)]"
-                  />
-                  <span>
-                    <span className="block text-sm font-medium text-[var(--text)]">In-app notifications</span>
-                    <span className="block text-xs text-[var(--muted)]">Show notifications inside the dashboard.</span>
-                  </span>
-                </label>
-
-                <div className="h-4 text-[11px] text-[var(--accent)]">{prefsMessage}</div>
-              </div>
+              <p className="text-xs leading-relaxed text-[var(--muted)]">
+                AgentFlow does not send email or in-app notifications yet, so there is
+                nothing to switch on here. Failed runs do show on the bell in the top
+                bar, which opens your run monitor.
+              </p>
             </div>
 
             {/* Advanced — developer surfaces, grouped out of the everyday path. */}
@@ -562,8 +519,10 @@ export default function SettingsPage() {
               </form>
 
               <div className="space-y-3">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text)] mb-2">Your app passwords ({personalKeys.length} of 5)</h4>
-                {personalKeys.length === 0 ? (
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text)] mb-2">Your app passwords ({personalKeys ? `${personalKeys.length} of 5` : "could not be loaded"})</h4>
+                {personalKeys === null ? (
+                  <p className="text-xs text-[var(--muted)]">Your app passwords could not be loaded — refresh the page to try again.</p>
+                ) : personalKeys.length === 0 ? (
                   <p className="text-xs text-[var(--muted)]">You have no app passwords yet. Make one above if another app needs to talk to AgentFlow.</p>
                 ) : (
                   personalKeys.map((key) => (
@@ -646,7 +605,9 @@ export default function SettingsPage() {
                 </p>
                 {connectionsError && <div className="notice notice-danger">{connectionsError}</div>}
                 {connections === null ? (
-                  <p className="text-xs text-[var(--muted)]">Loading connected services…</p>
+                  connectionsError ? null : (
+                    <p className="text-xs text-[var(--muted)]">Loading connected services…</p>
+                  )
                 ) : (
                   connections.map((row) => (
                     <div key={row.provider} className="ruled-row flex flex-col gap-2">
@@ -773,21 +734,15 @@ export default function SettingsPage() {
                 subtitle="Choose what people in this workspace are allowed to do."
               />
               <div className="space-y-4 text-xs">
+                {workspaceError && <div className="notice notice-danger" role="alert">{workspaceError}</div>}
                 <div className="space-y-1">
-                  <label htmlFor="workspace-role" className="text-[var(--muted)]">Your role</label>
-                  <select
-                    id="workspace-role"
-                    value={workspace?.role || 'admin'}
-                    onChange={(e) => saveWorkspace({ ...(workspace || {}), role: e.target.value })}
-                    disabled={workspaceSaving}
-                    className="input"
-                  >
-                    <option value="admin">Admin — full access</option>
-                    <option value="editor">Editor — create and edit</option>
-                    <option value="viewer">Viewer — read only</option>
-                  </select>
+                  <span className="text-[var(--muted)]">Your role</span>
+                  <p className="text-[var(--text)] font-medium capitalize">{workspace?.role || 'admin'}</p>
                   <p className="text-[11px] text-[var(--muted)]">
-                    Viewer is for people who should only look at agents and results, not change anything.
+                    Your role and the permissions below are set by the workspace
+                    owner on the server — they cannot be changed from this page,
+                    so they are shown read-only instead of as switches that
+                    silently flip back.
                   </p>
                 </div>
                 <div className="space-y-2">
@@ -801,11 +756,8 @@ export default function SettingsPage() {
                       <input
                         type="checkbox"
                         checked={Boolean(workspace?.permissions?.[field])}
-                        onChange={(e) => saveWorkspace({
-                          ...(workspace || {}),
-                          permissions: { ...(workspace?.permissions || {}), [field]: e.target.checked },
-                        })}
-                        disabled={workspaceSaving}
+                        readOnly
+                        disabled
                         className="w-4 h-4 accent-[var(--accent)]"
                       />
                       <span className="text-[11px]">{label}</span>
@@ -833,6 +785,32 @@ export default function SettingsPage() {
                 </div>
 
                 <div className="space-y-1">
+                  <label htmlFor="workspace-accent" className="text-[var(--muted)]">Accent colour</label>
+                  <select
+                    id="workspace-accent"
+                    value={resolveAccent(workspace?.appearance?.accent)}
+                    onChange={(e) => {
+                      // Apply immediately so the choice is visible
+                      // before the save round-trip finishes.
+                      applyAccent(e.target.value);
+                      saveWorkspace({
+                        ...(workspace || {}),
+                        appearance: { ...(workspace?.appearance || {}), accent: e.target.value },
+                      });
+                    }}
+                    disabled={workspaceSaving}
+                    className="input"
+                  >
+                    {ACCENT_CHOICES.map((choice) => (
+                      <option key={choice.value} value={choice.value}>{choice.label}</option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-[var(--muted)]">
+                    The colour used for highlights, links and buttons across your dashboard.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
                   <label htmlFor="workspace-topk" className="text-[var(--muted)]">How many file pieces to read when answering</label>
                   <select
                     id="workspace-topk"
@@ -844,9 +822,14 @@ export default function SettingsPage() {
                     disabled={workspaceSaving}
                     className="input"
                   >
-                    {[1, 3, 5, 10].map((value) => (
-                      <option key={value} value={value}>{value}</option>
-                    ))}
+                    {/* Include the saved value even when it is not a
+                        preset (e.g. 7): otherwise the select renders
+                        blank and misreports the effective setting. */}
+                    {[...new Set([1, 3, 5, 10, workspace?.defaults?.topK ?? 3])]
+                      .sort((a, b) => a - b)
+                      .map((value) => (
+                        <option key={value} value={value}>{value}</option>
+                      ))}
                   </select>
                   <p className="text-[11px] text-[var(--muted)]">
                     When your agent answers from your files, this is how many pieces it

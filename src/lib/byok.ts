@@ -46,6 +46,44 @@ const MAX_PROVIDER_CHARS = 64
 const MAX_MODEL_CHARS = 256
 const MAX_BASE_URL_CHARS = 256
 
+
+/**
+ * Pure public-https URL check (Lane D): a caller-supplied base/token URL
+ * is fetched server-side with the caller's key attached, so it must be a
+ * public https host — never localhost, a private/reserved IP literal, a
+ * .local/.internal name, or a URL carrying embedded credentials. DNS
+ * rebinding is still possible for a public name that resolves privately;
+ * the server fetch path re-checks resolution (src/lib/llm.ts). This
+ * literal check is the client-safe first gate, shared by every save path.
+ */
+export function isPublicHttpsUrl(value: string): boolean {
+  let url: URL
+  try { url = new URL(value.trim()) } catch { return false }
+  if (url.protocol !== 'https:' || url.username || url.password) return false
+  const host = url.hostname.toLowerCase().replace(/\.$/, '')
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return false
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])]
+    if ([a, b, Number(v4[3]), Number(v4[4])].some((n) => n > 255)) return false
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false
+    if (a === 169 && b === 254) return false
+    if (a === 172 && b >= 16 && b <= 31) return false
+    if (a === 192 && (b === 168 || b === 0 || b === 88)) return false
+    if (a === 198 && (b === 18 || b === 19 || b === 51)) return false
+    if (a === 203 && b === 0) return false
+    if (a === 100 && b >= 64 && b <= 127) return false
+    return true
+  }
+  if (host.includes(':')) {
+    const h = host.replace(/^\[|\]$/g, '')
+    if (h === '::1' || h === '::') return false
+    if (/^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith('::ffff:')) return false
+    return true
+  }
+  return host.includes('.')
+}
+
 function cleanString(value: unknown): string | null {
   return typeof value === 'string' ? value.trim() : null
 }
@@ -56,7 +94,7 @@ function cleanString(value: unknown): string | null {
  * - provider: a string, 1–64 characters
  * - key: a string, 1–4096 characters
  * - model / baseUrl, when present: strings of at most 256 characters
- * - baseUrl, when present: must start with 'https://'
+ * - baseUrl, when present: a public https URL (isPublicHttpsUrl)
  *
  * Extra fields are ignored. An empty model or baseUrl is dropped.
  */
@@ -81,7 +119,7 @@ export function parseAgentKey(value: unknown): ByokKey | null {
     if (typeof value.baseUrl !== 'string' || value.baseUrl.length > MAX_BASE_URL_CHARS) return null
     const baseUrl = value.baseUrl.trim()
     if (baseUrl) {
-      if (!baseUrl.startsWith('https://')) return null
+      if (!isPublicHttpsUrl(baseUrl)) return null
       parsed.baseUrl = baseUrl
     }
   }
@@ -172,7 +210,13 @@ export function maskedByokKey(): string | null {
  * reads like the key is broken, when the key may be fine and the service
  * is just slow or unreachable from this server (NVIDIA's Kimi model hangs
  * here past its 30s attempt timeout even with a valid key). Non-timeout
- * failures pass through unchanged.
+ * failures keep the provider's plain words, scrubbed (merge round):
+ * providers echo the presented key, credentialed URLs and internal
+ * endpoints in error bodies, and this message is shown to the user
+ * and persisted as lastTestError — so secret-shaped tokens and URLs
+ * are redacted and the result is length-capped. (Local scrub: this
+ * module is also imported client-side, so it cannot use the
+ * server-only log scrubber in src/lib/api/errors.ts.)
  */
 export function humanizeLlmTestError(message: string, providerLabel: string, timeoutSeconds: number): string {
   const lower = message.toLowerCase()
@@ -183,5 +227,13 @@ export function humanizeLlmTestError(message: string, providerLabel: string, tim
   ) {
     return `${providerLabel} took too long to answer (over ${timeoutSeconds} seconds) — the request timed out. Your key may still be fine; the service may be slow or unreachable from this server right now. Try the Google lite model, or try again in a moment.`
   }
-  return message
+  const scrubbed = message
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [hidden]')
+    .replace(/\b(sk|pk|rk|whsec|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}/g, '[hidden]')
+    .replace(/https?:\/\/[^\s"']+/gi, '[hidden address]')
+    .replace(/([?&](?:api[_-]?key|access[_-]?token|token|secret|password|key)=)[^&\s"']+/gi, '$1[hidden]')
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[hidden]')
+    .trim()
+    .slice(0, 300)
+  return scrubbed || `${providerLabel} did not accept the test. Check the key and try again.`
 }

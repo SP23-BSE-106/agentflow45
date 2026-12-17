@@ -2,12 +2,9 @@
  * Billing API (AF-020).
  *
  *   GET /api/billing — the caller's plan, limits and usage this month.
- *   GET /api/billing?teamId=<id> — the same, for one team.
  *
  * Login-only: guests get 401 (GUEST_LOGIN_REQUIRED), never another
- * user's numbers. Team billing is visible to the team owner only: a
- * team that does not exist answers 404, a team the caller does not own
- * answers 403. No key material is ever returned by this route.
+ * user's numbers. No key material is ever returned by this route.
  *
  * Stripe is deliberately NOT re-implemented here: checkout lives at
  * /api/payments/checkout, the signed webhook at /api/payments/webhook,
@@ -15,40 +12,29 @@
  * maintain (plan, status, endsAt, past-due notice).
  */
 import { NextResponse } from 'next/server'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
+import { logError } from '@/lib/api/errors'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { requireAuth } from '@/lib/auth/session'
 import { getBillingSummary } from '@/lib/billing/summary'
-import { resolveTeamOwner } from '@/lib/billing/teams'
 
 export async function GET(req: Request) {
+  const rl = await rateLimit(`billing:read:${getClientIp(req as never)}`, { windowMs: 60_000, max: 60 })
+  if (!rl.ok) return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
   try {
     const auth = await requireAuth()
     if (auth instanceof NextResponse) return auth
     const userId = auth.userId
 
-    const teamId = new URL(req.url).searchParams.get('teamId')
     const db = await getDb()
-    if (teamId) {
-      const ownerId = await resolveTeamOwner(db, teamId)
-      if (ownerId === null) {
-        return NextResponse.json({ error: 'Team not found.' }, { status: 404 })
-      }
-      if (ownerId !== userId) {
-        return NextResponse.json(
-          { error: 'Only the team owner can see team billing.' },
-          { status: 403 },
-        )
-      }
-    }
-
-    const summary = await getBillingSummary(db, { userId, teamId })
+    const summary = await getBillingSummary(db, { userId })
     if (!summary) {
       return NextResponse.json({ error: 'Account not found.' }, { status: 404 })
     }
     return NextResponse.json({ ...summary, guest: false })
   } catch (error) {
-    console.error('[billing] summary failed:', error)
+    logError('[billing] summary failed:', error)
     return NextResponse.json({ error: 'Could not load billing.' }, { status: 500 })
   }
 }

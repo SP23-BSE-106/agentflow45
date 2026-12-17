@@ -21,7 +21,7 @@ export const WORKFLOW_TEMPLATES: Array<{
     graph: {
       nodes: [
         { id: 'trigger_1', name: 'User Question', type: 'trigger', description: 'Receives the user question.', config: {} },
-        { id: 'rag_1', name: 'Retrieve Context', type: 'rag', description: 'Finds relevant document chunks.', config: { topK: 3 } },
+        { id: 'rag_1', name: 'Retrieve Context', type: 'rag', description: 'Finds relevant document chunks.', config: {} },
         { id: 'llm_1', name: 'Answer Writer', type: 'llm', description: 'Writes a grounded answer.', config: { systemPrompt: 'Answer only from retrieved context.' } },
         { id: 'output_1', name: 'Return Answer', type: 'output', description: 'Returns the final answer.', config: {} },
       ],

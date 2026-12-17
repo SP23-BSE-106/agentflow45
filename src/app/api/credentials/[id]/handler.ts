@@ -9,24 +9,31 @@
  * 404 — the response never reveals whether the id exists for someone
  * else. No credential value is ever returned.
  */
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
+import { logError } from '@/lib/api/errors'
 
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
+import { authErrorResponse, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { deleteCredential } from '@/lib/credentials/store'
 
 export async function DELETE(
-  _request: Request,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const rl = await rateLimit(`credentials:delete:ip:${getClientIp(request)}`, { windowMs: 60_000, max: 30 })
+  if (!rl.ok) {
+    return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
+  }
   try {
     const token = await getSessionTokenFromCookies()
     if (!token) return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     let userId: string
     try {
       userId = (await verifyJwtSession(token)).sub
-    } catch {
-      return NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
+    } catch (error) {
+      // DB/config fault is a plain 503, not \"log in again\" (merge round).
+      return authErrorResponse(error) ?? NextResponse.json({ error: GUEST_LOGIN_REQUIRED }, { status: 401 })
     }
 
     const { id } = await params
@@ -36,7 +43,7 @@ export async function DELETE(
     }
     return NextResponse.json({ success: true })
   } catch (error) {
-    console.error('[credentials] delete failed:', error)
+    logError('[credentials] delete failed:', error)
     return NextResponse.json({ error: 'Failed to delete credential' }, { status: 500 })
   }
 }

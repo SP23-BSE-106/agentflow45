@@ -1,7 +1,7 @@
 import type { NextRequest } from 'next/server'
 
-import { methodNotAllowed, notFound, type DispatchContext } from '@/lib/api/routeDispatch'
-import { errorResponse } from '@/lib/api/errors'
+import { allowedMethods, methodNotAllowed, notFound, type DispatchContext } from '@/lib/api/routeDispatch'
+import { errorResponse, logError } from '@/lib/api/errors'
 
 import * as generate from './generate/handler'
 import * as root from './handler'
@@ -12,6 +12,7 @@ import * as versions from './versions/handler'
 import * as testExecute from './[id]/test-execute/handler'
 import * as webhookUrl from './[id]/webhook-url/handler'
 import * as agentApiKey from './[id]/api-key/handler'
+import * as agentFiles from './[id]/files/handler'
 
 // Workflow generation calls a model end to end. Without an explicit budget
 // Vercel applies its default, which is shorter than the request below — the
@@ -84,6 +85,11 @@ async function run(
     // GET /api/agents/:id/webhook-url — same fold as test-execute above.
     mod = webhookUrl
     handlerCtx = { params: Promise.resolve({ id: path[0] }) }
+  } else if (path.length === 2 && path[1] === 'files') {
+    // GET/POST /api/agents/:id/files — this agent's selected files only
+    // (sandbox list/count + attach), never the whole library.
+    mod = agentFiles
+    handlerCtx = { params: Promise.resolve({ id: path[0] }) }
   } else if (path.length === 2 && path[1] === 'api-key') {
     // POST/GET /api/agents/:id/api-key — the per-agent app password (D3,
     // Lane B). Same fold as test-execute above: the handler module is new,
@@ -96,7 +102,7 @@ async function run(
   }
 
   const handler = (mod as Record<string, unknown>)[method] as Handler | undefined
-  if (typeof handler !== 'function') return methodNotAllowed()
+  if (typeof handler !== 'function') return methodNotAllowed(allowedMethods(mod))
 
   // A throw anywhere in the handler used to escape as an empty HTTP 500.
   // Map it to an honest JSON error instead (503 when the database is down,
@@ -104,7 +110,7 @@ async function run(
   try {
     return await handler(request, handlerCtx)
   } catch (error) {
-    console.error('[api/agents] Unhandled handler error:', error)
+    logError('[api/agents] Unhandled handler error:', error)
     return errorResponse(error)
   }
 }

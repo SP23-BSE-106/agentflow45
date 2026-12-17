@@ -195,7 +195,10 @@ test('builder: POST /api/execute runs the 6-node workflow and records a real run
       assert.ok(types.includes(type), `execute trace is missing a ${type} step: ${types.join(',')}`)
     }
     assert.ok(body.trace.every((step) => step.ok), 'a node step failed in the execute trace')
-    assert.ok(body.sources.length >= 1, 'execute returned no RAG sources')
+    // Sources by mode: an API-key call is deployment — no source
+    // fields at all (the sandbox test run is where sources show).
+    assert.ok(!('sources' in body), 'deployment execute leaked a sources field')
+    assert.ok(!('grounded' in body), 'deployment execute leaked a grounded field')
     // Same payload-preservation rule as above: the output is the API text.
     assert.strictEqual(body.output, API_TEXT)
     const recorded = dbFake.__dump('workflow_runs')

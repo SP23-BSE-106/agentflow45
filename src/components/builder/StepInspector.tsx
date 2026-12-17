@@ -42,8 +42,13 @@ import { FormFieldBuilder } from "@/components/builder/FormFieldBuilder";
 // step to the shared `CredentialPicker` name.
 import { CredentialPicker } from "@/components/credentials/CredentialPicker";
 import { CREDENTIAL_TYPES } from "@/lib/credentials/types";
+import { PROVIDER_CREDENTIAL_TYPE } from "@/lib/credentials/providerMap";
 import type { NodeDescription, NodeProperty } from "@/lib/nodes";
 import { validateNodeConfig } from "@/lib/nodes/schemas";
+import {
+  validateExpressionSyntax,
+  validateTemplateSyntax,
+} from "@/lib/expression/engine";
 
 /** Properties whose string value reads better as a multi-line editor. */
 const LONG_TEXT_PROPERTIES = new Set(["code", "body", "responseBody"]);
@@ -201,21 +206,81 @@ export type InspectorCommit =
  * draft is refused in plain words and the caller keeps the last good
  * config — this function never mutates its input.
  */
+/**
+ * Expression syntax errors in a draft config, in plain words. A broken
+ * {{ }} template or If/Switch expression used to save happily and fail
+ * only when the flow ran; the inspector now refuses it at Save, with
+ * the same parser the executor uses. The Code step's JavaScript is not
+ * an expression and is never checked here.
+ */
+export function inspectorExpressionErrors(
+  config: Record<string, unknown>,
+): string[] {
+  const errors: string[] = [];
+  const checkValue = (key: string, value: unknown): void => {
+    if (typeof value === "string") {
+      if (key === "code") return;
+      if (key === "expression" && value.trim()) {
+        // The If executor strips {{ }} wrappers before evaluating, so
+        // validate exactly that transformed text.
+        const stripped = value.replace(
+          /\{\{\s*([\s\S]*?)\s*\}\}/g,
+          (_m, inner: string) => `(${inner})`,
+        );
+        const error = validateExpressionSyntax(stripped);
+        if (error) errors.push(`Expression — ${error}`);
+        return;
+      }
+      if (value.includes("{{")) {
+        const error = validateTemplateSyntax(value);
+        if (error) errors.push(`${key} — ${error}`);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value) checkValue(key, entry);
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const [childKey, child] of Object.entries(value)) {
+        checkValue(childKey, child);
+      }
+    }
+  };
+  for (const [key, value] of Object.entries(config)) checkValue(key, value);
+  return errors;
+}
+
 export function commitInspectorConfig(
   nodeType: string,
   draft: Record<string, unknown>,
 ): InspectorCommit {
   const result = validateNodeConfig(nodeType, draft);
-  if (result.ok) return { ok: true, config: result.config };
-  return { ok: false, errors: result.errors.map(toPlainInspectorError) };
+  if (!result.ok) return { ok: false, errors: result.errors.map(toPlainInspectorError) };
+  const expressionErrors = inspectorExpressionErrors(result.config);
+  if (expressionErrors.length > 0) return { ok: false, errors: expressionErrors };
+  return { ok: true, config: result.config };
 }
 
 /** True when the draft differs from the saved config. */
+function stableConfigText(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableConfigText).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries
+      .map(([k, v]) => `${JSON.stringify(k)}:${stableConfigText(v)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
 export function isInspectorDirty(
   config: Record<string, unknown>,
   draft: Record<string, unknown>,
 ): boolean {
-  return JSON.stringify(config) !== JSON.stringify(draft);
+  return stableConfigText(config) !== stableConfigText(draft);
 }
 
 // ── Field controls ────────────────────────────────────────────────────
@@ -253,13 +318,18 @@ function InspectorJsonField({
   const [text, setText] = React.useState(() => stringify(value));
   const [error, setError] = React.useState<string | null>(null);
   const [lastKey, setLastKey] = React.useState(() => JSON.stringify(value ?? field.default));
+  // The last value this field itself emitted. When the draft echoes it
+  // back, the text on screen is the user's own typing and must not be
+  // reformatted under their cursor; only a genuinely outside change
+  // (Cancel, a new selection) replaces the text.
+  const [emittedKey, setEmittedKey] = React.useState<string | null>(null);
   const key = JSON.stringify(value ?? field.default);
-  // Adopt an outside change (Cancel, or a new selection) — the React
-  // documented "adjust state during render" pattern, not an effect.
   if (key !== lastKey) {
     setLastKey(key);
-    setText(stringify(value));
-    setError(null);
+    if (key !== emittedKey) {
+      setText(stringify(value));
+      setError(null);
+    }
   }
   React.useEffect(() => {
     onValidity(field.name, error);
@@ -276,7 +346,9 @@ function InspectorJsonField({
           const next = e.target.value;
           setText(next);
           try {
-            onChange(JSON.parse(next));
+            const parsed = JSON.parse(next);
+            setEmittedKey(JSON.stringify(parsed));
+            onChange(parsed);
             setError(null);
           } catch {
             setError("That isn't valid JSON yet — fix it before saving.");
@@ -286,6 +358,97 @@ function InspectorJsonField({
         className={`${inputClass} min-h-20 font-mono`}
       />
       {error ? <p className="text-[10px] text-[var(--danger)]">{error}</p> : fieldHint(field)}
+    </div>
+  );
+}
+
+/** A number field with local text: typing "0." on the way to "0.5"
+ *  must not snap back to "0" (the parsed value echoes through the
+ *  draft, so a fully controlled box eats the decimal point). A wrong
+ *  value stays visible so Save can refuse it in plain words. */
+function InspectorNumberField({
+  field,
+  value,
+  onChange,
+}: {
+  field: InspectorField;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  const shown = typeof value === "number" ? String(value) : typeof value === "string" ? value : "";
+  const [text, setText] = React.useState(shown);
+  const [lastShown, setLastShown] = React.useState(shown);
+  const [emitted, setEmitted] = React.useState<string | null>(null);
+  if (shown !== lastShown) {
+    setLastShown(shown);
+    if (shown !== emitted) setText(shown);
+  }
+  return (
+    <div className="space-y-1.5">
+      {fieldLabel(field)}
+      <input
+        type="text"
+        inputMode="decimal"
+        value={text}
+        onChange={(e) => {
+          const next = e.target.value;
+          setText(next);
+          if (next.trim() === "") {
+            setEmitted("");
+            onChange(undefined);
+            return;
+          }
+          const parsed = Number(next);
+          const emittedValue = Number.isNaN(parsed) ? next : parsed;
+          setEmitted(String(emittedValue));
+          onChange(emittedValue);
+        }}
+        className={inputClass}
+      />
+      {fieldHint(field)}
+    </div>
+  );
+}
+
+/** A one-per-line list with local text: pressing Enter to start the
+ *  next line must not snap back (the parsed list drops the empty
+ *  line, so a fully controlled box makes a second line untypable). */
+function InspectorStringArrayField({
+  field,
+  value,
+  onChange,
+}: {
+  field: InspectorField;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  const shown = Array.isArray(value) ? (value as unknown[]).join("\n") : "";
+  const [text, setText] = React.useState(shown);
+  const [lastShown, setLastShown] = React.useState(shown);
+  const [emitted, setEmitted] = React.useState<string | null>(null);
+  if (shown !== lastShown) {
+    setLastShown(shown);
+    if (shown !== emitted) setText(shown);
+  }
+  return (
+    <div className="space-y-1.5">
+      {fieldLabel(field)}
+      <textarea
+        value={text}
+        onChange={(e) => {
+          const next = e.target.value;
+          setText(next);
+          const parsed = next
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+          setEmitted(parsed.join("\n"));
+          onChange(parsed);
+        }}
+        placeholder="One value per line"
+        className={`${inputClass} min-h-16`}
+      />
+      {fieldHint(field)}
     </div>
   );
 }
@@ -311,14 +474,19 @@ function InspectorPropertyField({
   }
 
   if (field.kind === "select") {
+    const stored = typeof value === "string" ? value : String(field.default);
+    const storedKnown = field.options.some((option) => option.value === stored);
     return (
       <div className="space-y-1.5">
         {fieldLabel(field)}
         <select
-          value={typeof value === "string" ? value : String(field.default)}
+          value={stored}
           onChange={(e) => onChange(e.target.value)}
           className={inputClass}
         >
+          {!storedKnown && (
+            <option value={stored}>{stored} (saved value — not a current choice)</option>
+          )}
           {field.options.map((option) => (
             <option key={option.value} value={option.value}>
               {option.name}
@@ -349,32 +517,7 @@ function InspectorPropertyField({
   }
 
   if (field.kind === "number") {
-    // Text input (not number): a wrong value must stay visible so Save
-    // can refuse it in plain words, instead of the browser silently
-    // emptying the box.
-    return (
-      <div className="space-y-1.5">
-        {fieldLabel(field)}
-        <input
-          type="text"
-          inputMode="decimal"
-          value={
-            typeof value === "number" ? String(value) : typeof value === "string" ? value : ""
-          }
-          onChange={(e) => {
-            const text = e.target.value;
-            if (text.trim() === "") {
-              onChange(undefined);
-              return;
-            }
-            const parsed = Number(text);
-            onChange(Number.isNaN(parsed) ? text : parsed);
-          }}
-          className={inputClass}
-        />
-        {fieldHint(field)}
-      </div>
-    );
+    return <InspectorNumberField field={field} value={value} onChange={onChange} />;
   }
 
   if (field.kind === "json" || field.kind === "collection") {
@@ -384,26 +527,7 @@ function InspectorPropertyField({
   }
 
   if (field.kind === "stringArray") {
-    const lines = Array.isArray(value) ? (value as unknown[]).join("\n") : "";
-    return (
-      <div className="space-y-1.5">
-        {fieldLabel(field)}
-        <textarea
-          value={lines}
-          onChange={(e) =>
-            onChange(
-              e.target.value
-                .split("\n")
-                .map((line) => line.trim())
-                .filter(Boolean),
-            )
-          }
-          placeholder="One value per line"
-          className={`${inputClass} min-h-16`}
-        />
-        {fieldHint(field)}
-      </div>
-    );
+    return <InspectorStringArrayField field={field} value={value} onChange={onChange} />;
   }
 
   if (field.kind === "secret") {
@@ -516,17 +640,17 @@ function InspectorEmptyNote({
     return (
       <div className="space-y-2">
         <p className="text-[10px] text-muted">
-          Another flow starts this one. When that flow reaches its “Run another flow” step and
-          picks this flow, this flow runs from the start, and whatever the other flow sends
+          Another agent starts this one. When that agent reaches its “Ask another agent” step and
+          picks this agent, this agent runs from the start, and the question it was asked
           arrives as the first message.
         </p>
         <p className="text-[10px] text-muted">
-          Test it runs this flow once now, the same as pressing Run, using the words in “What
+          Test it runs this agent once now, the same as pressing Run, using the words in “What
           to run it with” below.
         </p>
         <Button type="button" variant="outline" size="sm" disabled={isRunning} onClick={onTestIt}>
           <Play className="icon-xs mr-1.5" />
-          {isRunning ? "Running…" : "Test it — run this flow once"}
+          {isRunning ? "Running…" : "Test it — run this agent once"}
         </Button>
       </div>
     );
@@ -553,6 +677,13 @@ export function mergeInspectorSave(
   validated: Record<string, unknown>,
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...live };
+  for (const key of Object.keys(initial)) {
+    // Cleared in the inspector and absent from the validated config:
+    // remove it, unless the live config moved it meanwhile.
+    if (!(key in validated) && JSON.stringify(live[key]) === JSON.stringify(initial[key])) {
+      delete merged[key];
+    }
+  }
   for (const [key, value] of Object.entries(validated)) {
     const touched = JSON.stringify(value) !== JSON.stringify(initial[key]);
     const liveMoved = JSON.stringify(live[key]) !== JSON.stringify(initial[key]);
@@ -573,7 +704,7 @@ export type StepInspectorProps = {
    *  the page can three-way merge (see `mergeInspectorSave`) instead of
    *  overwriting a change made elsewhere while the draft was open. */
   onSave: (config: Record<string, unknown>, baseConfig: Record<string, unknown>) => void;
-  /** Page-owned pickers (Ask teammate, Execute Workflow) — the inspector
+  /** Page-owned pickers (Ask another agent) — the inspector
    *  asks the page first; a null return falls back to the generic field. */
   renderSpecialField?: (
     prop: NodeProperty,
@@ -705,7 +836,7 @@ export function StepInspector({
         </span>
         <p className="text-[10px] text-muted">
           {desc.description ??
-            "These fields come from the node itself. What you set here is saved with the node and used when the workflow runs."}
+            "These fields come from the node itself. What you set here is saved with the node and used when the agent runs."}
         </p>
       </div>
 
@@ -737,6 +868,11 @@ export function StepInspector({
                 <CredentialPicker
                   key={cred.credentialType}
                   types={[cred.credentialType]}
+                  providerId={
+                    PROVIDER_CREDENTIAL_TYPE[desc.name] === cred.credentialType
+                      ? desc.name
+                      : undefined
+                  }
                   value={
                     typeof credentialsValue[cred.credentialType] === "string"
                       ? { [cred.credentialType]: credentialsValue[cred.credentialType] }

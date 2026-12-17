@@ -4,8 +4,8 @@ import crypto from 'node:crypto'
 
 import { getDb } from '@/lib/mongo/mongo'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { rethrowIfServerFault, GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 import { getClientIp, rateLimit } from '@/lib/rateLimit'
-import { GUEST_LOGIN_REQUIRED } from '@/lib/auth/session'
 
 /**
  * POST   /api/agents/:id/capabilities   — add a capability to an agent
@@ -21,7 +21,10 @@ async function getAuthenticatedUserId(): Promise<string | null> {
   if (!token) return null
   try {
     return (await verifyJwtSession(token)).sub
-  } catch {
+  } catch (error) {
+    // DB/config fault rethrows to the dispatcher's plain 503; only a
+    // genuinely invalid session reads as signed-out (merge round).
+    rethrowIfServerFault(error)
     return null
   }
 }
@@ -44,7 +47,7 @@ export async function POST(
   }
 
   const body = await request.json().catch(() => null)
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 })
   }
 
@@ -54,6 +57,18 @@ export async function POST(
   }
   if (typeof description !== 'string' || !description.trim()) {
     return NextResponse.json({ error: 'capability description is required' }, { status: 400 })
+  }
+  if (name.trim().length > 120 || description.trim().length > 2_000) {
+    return NextResponse.json({ error: 'capability name/description is too long.' }, { status: 400 })
+  }
+  for (const [field, schema] of [['inputSchema', inputSchema], ['outputSchema', outputSchema]] as const) {
+    if (
+      schema !== undefined &&
+      (typeof schema !== 'object' || schema === null || Array.isArray(schema) ||
+        JSON.stringify(schema).length > 20_000)
+    ) {
+      return NextResponse.json({ error: `${field} must be a JSON schema object.` }, { status: 400 })
+    }
   }
 
   const db = await getDb()
@@ -71,6 +86,20 @@ export async function POST(
   }
 
   const capabilities = Array.isArray(agent.capabilities) ? agent.capabilities : []
+  if (capabilities.length >= 50) {
+    return NextResponse.json({ error: 'This agent already has 50 capabilities.' }, { status: 409 })
+  }
+  if (
+    capabilities.some(
+      (cap: { name?: unknown }) =>
+        typeof cap?.name === 'string' && cap.name.trim().toLowerCase() === capability.name.toLowerCase(),
+    )
+  ) {
+    return NextResponse.json(
+      { error: `This agent already has a capability named "${capability.name}".` },
+      { status: 409 },
+    )
+  }
   capabilities.push(capability)
 
   const result = await db
@@ -82,7 +111,7 @@ export async function POST(
     )
 
   if (!result) return NextResponse.json({ error: 'Agent not found' }, { status: 404 })
-  return NextResponse.json(result, { status: 200 })
+  return NextResponse.json(result, { status: 201 })
 }
 
 export async function DELETE(

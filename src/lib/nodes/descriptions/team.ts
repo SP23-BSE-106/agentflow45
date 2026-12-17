@@ -16,19 +16,20 @@ import type { NodeDescription } from '../registry';
 
 export const askDescription: NodeDescription = {
   name: 'ask',
-  displayName: 'Ask a Teammate',
-  group: ['team'],
+  displayName: 'Ask another agent',
+  group: ['agent'],
+  hidden: true,
   version: 1,
   inputs: ['main'],
   outputs: ['main'],
   properties: [
     {
       name: 'to',
-      displayName: 'Teammate',
+      displayName: 'Agent to ask',
       type: 'string',
       default: '',
       description:
-        'Pick a teammate from your agents — stored as the agent id. A role or name typed before still works. The teammate must belong to the same user.',
+        'Pick one of your agents — stored as the agent id. A role or name typed before still works. The agent must belong to you.',
       required: true,
     },
     {
@@ -44,9 +45,9 @@ export const askDescription: NodeDescription = {
       type: 'boolean',
       default: true,
       description:
-        'When on, the node waits for the teammate to answer before continuing. When off, it records the question and continues at once.',
+        'When on, the step waits for the other agent to answer before continuing. When off, it records the question and continues at once.',
     },
   ],
-  defaults: { name: 'Ask a Teammate' },
-  description: 'Ask another agent on your team a question mid-run and continue with its reply.',
+  defaults: { name: 'Ask another agent' },
+  description: 'Ask one of your other agents a question and continue with its answer.',
 };

@@ -1,11 +1,19 @@
 import { NextResponse } from 'next/server'
+import { logError } from '@/lib/api/errors'
 import type Stripe from 'stripe'
 import { getStripe } from '@/lib/stripe'
 import { getSessionTokenFromCookies, verifyJwtSession } from '@/lib/auth/jwt'
+import { authErrorResponse } from '@/lib/auth/session'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { proLineItems } from '@/lib/payments'
 
 export async function POST(req: Request) {
   try {
+    // Per-IP rate limit (merge round): checkout creation had no bucket.
+    const rl = await rateLimit(`payments:checkout:ip:${getClientIp(req)}`, { windowMs: 60_000, max: 30 })
+    if (!rl.ok) {
+      return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
+    }
     const token = await getSessionTokenFromCookies()
     if (!token) {
       return NextResponse.json(
@@ -21,10 +29,11 @@ export async function POST(req: Request) {
       const payload = await verifyJwtSession(token)
       userEmail = payload.email
       userId = payload.sub
-    } catch {
+    } catch (error) {
+      // DB/config fault is a plain 503, not "log in again" (merge round).
       // A stale or revoked session must not create a checkout that cannot be
       // tied to an account when Stripe redirects back.
-      return NextResponse.json(
+      return authErrorResponse(error) ?? NextResponse.json(
         { error: 'Session expired or revoked — log in again.' },
         { status: 401 },
       )
@@ -39,7 +48,7 @@ export async function POST(req: Request) {
     } else {
       if (!domain) {
         return NextResponse.json(
-          { error: 'DOMAIN is not set on the server, so the checkout return URL cannot be built. Set it to the deployed app URL.' },
+          { error: 'Checkout is not set up on this server yet. Please try again later.' },
           { status: 500 },
         )
       }
@@ -47,7 +56,16 @@ export async function POST(req: Request) {
     }
     if (domainUrl.protocol !== 'https:' && domainUrl.protocol !== 'http:') {
       return NextResponse.json(
-        { error: 'The checkout return URL must use HTTP or HTTPS.' },
+        { error: 'Checkout is not set up on this server yet. Please try again later.' },
+        { status: 500 },
+      )
+    }
+    // In production the return URL carries the checkout session id, so it
+    // must be HTTPS; plain HTTP would expose it in transit. (Development
+    // keeps http://localhost working.)
+    if (process.env.NODE_ENV === 'production' && domainUrl.protocol !== 'https:') {
+      return NextResponse.json(
+        { error: 'Checkout is not set up on this server yet. Please try again later.' },
         { status: 500 },
       )
     }
@@ -81,9 +99,18 @@ export async function POST(req: Request) {
 
     const session = await getStripe().checkout.sessions.create(sessionParams)
 
+    if (!session.url) {
+      // No hosted page to send the payer to: that is a failure, not a
+      // successful checkout with a null URL.
+      console.error('Stripe checkout session created without a URL.')
+      return NextResponse.json(
+        { error: 'Could not start checkout. Please try again.' },
+        { status: 502 },
+      )
+    }
     return NextResponse.json({ url: session.url, sessionId: session.id })
   } catch (error: unknown) {
-    console.error('Error creating Stripe checkout session:', error)
+    logError('Error creating Stripe checkout session:', error)
     // Never echo the raw error: Stripe internals are server-side.
     return NextResponse.json(
       { error: 'Could not start checkout. Please try again.' },

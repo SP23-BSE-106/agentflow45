@@ -68,6 +68,15 @@ export function validateJwtClaims(
   }
   if (header.alg !== 'HS256') throw new Error('Invalid token algorithm')
   if (typeof body.sub !== 'string' || !body.sub) throw new Error('Invalid token subject')
+  if (typeof body.email !== 'string' || !body.email) throw new Error('Invalid token email')
+  // iat drives the password-changed revocation check; a token without a
+  // sane issued-at must not slip past it (undefined < changedAt is false).
+  if (typeof body.iat !== 'number' || !Number.isFinite(body.iat)) {
+    throw new Error('Invalid token issued-at')
+  }
+  if (body.iat > Math.floor(Date.now() / 1000) + 300) {
+    throw new Error('Invalid token issued-at')
+  }
   if (body.iss !== issuer) throw new Error('Invalid token issuer')
   if (typeof body.exp !== 'number' || !Number.isFinite(body.exp)) {
     throw new Error('Invalid token expiry')

@@ -84,7 +84,11 @@ test('C1: validateAgentFields accepts a valid systemPrompt and role', () => {
 })
 
 test('C2: validateAgentFields rejects a bad role and names the allowed roles', () => {
-  for (const badRole of ['superuser', '', 'admin', 123, 'fact-checker']) {
+  // Empty role is an explicit clear (persona job removable), not a bad role.
+  const cleared = validateAgentFields({ role: '' })
+  assert.strictEqual(cleared.ok, true, JSON.stringify(cleared.errors))
+  assert.ok(!cleared.fields.role, 'cleared role must be empty')
+  for (const badRole of ['superuser', 'admin', 123, 'fact-checker']) {
     const result = validateAgentFields({ role: badRole })
     assert.strictEqual(result.ok, false, `role ${JSON.stringify(badRole)} must be rejected`)
     assert.ok(result.errors.length >= 1, 'a bad role must produce an error')

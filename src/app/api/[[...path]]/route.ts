@@ -21,7 +21,6 @@
  *   /api/knowledge/*  -> knowledge/handler (parses request.url)
  *   /api/memory/*     -> memory/handler (parses request.url)
  *   /api/templates/*  -> templates/handler (parses request.url)
- *   /api/teams/*      -> teams/handler (takes the path as ctx params)
  *   /api/analytics    -> analytics/handler
  *   /api/billing      -> billing/handler
  *   /api/contact      -> contact/handler
@@ -42,13 +41,25 @@
  *
  * Each area keeps its own error semantics: table dispatchers wrap throws
  * in errorResponse via routeDispatch.dispatch, agents/runs wrap
- * theirs, and the single-function handlers catch internally — this file
- * adds no blanket try/catch of its own.
+ * theirs, and the single-function handlers catch internally. This file
+ * still adds a blanket catch as the last line (cross-cutting lane):
+ * several single-function handlers only catch around part of their body
+ * (auth/DB calls sit outside their try), and orchestrate's permission /
+ * ownership / DB calls sit outside its try too — those throws used to
+ * escape as Next's empty HTTP 500 with no JSON body at all. Now every
+ * /api/* failure answers the same honest JSON (503 when the database or
+ * server setup is the problem, generic 500 otherwise, scrubbed log).
  */
 
 import type { NextRequest } from 'next/server'
 
-import { methodNotAllowed, notFound, type DispatchContext } from '@/lib/api/routeDispatch'
+import {
+  allowedMethods,
+  methodNotAllowed,
+  notFound,
+  type DispatchContext,
+} from '@/lib/api/routeDispatch'
+import { errorResponse, logError } from '@/lib/api/errors'
 
 import { handleAgents } from '../agents/dispatch'
 import * as runs from '../runs/[[...path]]/handler'
@@ -61,7 +72,6 @@ import { handleSettings } from '../settings/dispatch'
 import * as knowledge from '../knowledge/handler'
 import * as memory from '../memory/handler'
 import * as templates from '../templates/handler'
-import * as teams from '../teams/handler'
 import * as analytics from '../analytics/handler'
 import * as billing from '../billing/handler'
 import * as contact from '../contact/handler'
@@ -95,11 +105,24 @@ function call(
   ctx?: unknown,
 ): Response | Promise<Response> {
   const handler = (mod as Record<string, unknown>)[method] as Handler | undefined
-  if (typeof handler !== 'function') return methodNotAllowed()
+  if (typeof handler !== 'function') return methodNotAllowed(allowedMethods(mod))
   return handler(request, ctx)
 }
 
 async function run(method: string, request: NextRequest, ctx: DispatchContext): Promise<Response> {
+  try {
+    return await dispatchArea(method, request, ctx)
+  } catch (error) {
+    logError('api unhandled handler error', error)
+    return errorResponse(error)
+  }
+}
+
+async function dispatchArea(
+  method: string,
+  request: NextRequest,
+  ctx: DispatchContext,
+): Promise<Response> {
   const { path = [] } = await ctx.params
   const [area, ...rest] = path
 
@@ -128,19 +151,26 @@ async function run(method: string, request: NextRequest, ctx: DispatchContext): 
       return call(memory, method, request)
     case 'templates':
       return call(templates, method, request)
-    case 'teams':
-      return call(teams, method, request, { params: Promise.resolve({ path: rest }) })
     case 'analytics':
-      return call(analytics, method, request)
+      // No subpaths exist under /api/analytics: /api/analytics/anything is a
+      // 404, not the same handler answering a wrong URL with success.
+      if (rest.length === 0) return call(analytics, method, request)
+      return notFound()
     case 'billing':
-      return call(billing, method, request)
+      // No subpaths exist under /api/billing: /api/billing/anything is a
+      // 404, not the same handler answering a wrong URL with success.
+      if (rest.length === 0) return call(billing, method, request)
+      return notFound()
     case 'contact':
-      return call(contact, method, request)
+      // No subpaths exist under /api/contact: /api/contact/anything is a
+      // 404, not the same handler answering a wrong URL with success.
+      if (rest.length === 0) return call(contact, method, request)
+      return notFound()
     case 'execute':
       // G6a: the live per-step stream is POST-only — any other method
       // on a registered path is a 405, as for every other route.
       if (rest.length === 1 && rest[0] === 'stream') {
-        return method === 'POST' ? execute.stream(request) : methodNotAllowed()
+        return method === 'POST' ? execute.stream(request) : methodNotAllowed(['POST'])
       }
       if (rest.length === 0) return call(execute, method, request)
       return notFound()
@@ -148,7 +178,10 @@ async function run(method: string, request: NextRequest, ctx: DispatchContext): 
       if (rest.length === 0) return call(supportChat, method, request)
       return notFound()
     case 'keys':
-      return call(keys, method, request)
+      // No subpaths exist under /api/keys: /api/keys/anything is a
+      // 404, not the same handler answering a wrong URL with success.
+      if (rest.length === 0) return call(keys, method, request)
+      return notFound()
     case 'credentials':
       if (rest.length === 0) return call(credentials, method, request)
       if (rest.length === 1) {

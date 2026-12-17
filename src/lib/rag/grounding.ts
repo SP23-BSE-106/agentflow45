@@ -39,11 +39,125 @@ export function hasGrounding(hits: Array<{ similarity: number }>): boolean {
  */
 export function parseTopK(value: unknown, fallback = 3): number {
   if (value === null || value === undefined) return fallback
+  // Only a real number or a numeric string means a topK. Number(true)=1,
+  // Number([])=0 and Number({})=NaN used to turn junk payloads into a
+  // silent topK of 1 instead of the fallback.
+  if (typeof value !== 'number' && typeof value !== 'string') return fallback
   if (typeof value === 'string' && value.trim() === '') return fallback
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
   return Math.max(1, Math.min(Math.round(n), 50))
 }
+
+/** True when a caller actually supplied a usable topK (vs absent/junk). */
+export function hasUsableTopK(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value)
+  return typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))
+}
+
+/**
+ * Resolve the effective topK: an explicit usable request value wins,
+ * else the saved workspace default, else 3 — the same precedence
+ * /api/execute and the orchestrator already use, so every retrieval
+ * surface honours the Settings choice identically.
+ */
+export function resolveTopK(requested: unknown, workspaceTopK: unknown): number {
+  if (hasUsableTopK(requested)) return parseTopK(requested, 3)
+  return parseTopK(workspaceTopK, 3)
+}
+
+/**
+ * Combine ranked hits from several documents into the final topK.
+ *
+ * Two rules, both about not letting one document's near-duplicate
+ * chunks answer a question that spans documents:
+ *   1. De-duplicate: the same chunk row twice, or identical text in
+ *      two documents, counts once (the higher-ranked copy wins).
+ *   2. Soft per-document cap: in the first pass a document may take at
+ *      most ceil(topK/2) slots, so a second relevant document always
+ *      gets in when one exists in the candidate pool. Leftover slots
+ *      then fill from the skipped hits in rank order, so a
+ *      single-document base still returns a full topK.
+ * The result is restored to rank order. Input must already be ranked
+ * best-first; text may be ciphertext (vector store) — identical stored
+ * text still de-duplicates, and the cap needs no text at all.
+ */
+export function selectDiverseHits<T extends { documentId?: string; chunkIndex?: number; text?: string }>(
+  ranked: readonly T[],
+  topK: number,
+): T[] {
+  const k = parseTopK(topK, 3)
+  const seen = new Set<string>()
+  const deduped: Array<{ hit: T; rank: number }> = []
+  ranked.forEach((hit, rank) => {
+    const textKey = typeof hit.text === 'string' && hit.text.trim()
+      ? `text:${hit.text.trim().replace(/\s+/g, ' ').toLowerCase()}`
+      : null
+    const rowKey = hit.documentId !== undefined && hit.chunkIndex !== undefined
+      ? `row:${hit.documentId}:${hit.chunkIndex}`
+      : null
+    if ((textKey && seen.has(textKey)) || (rowKey && seen.has(rowKey))) return
+    if (textKey) seen.add(textKey)
+    if (rowKey) seen.add(rowKey)
+    deduped.push({ hit, rank })
+  })
+  if (deduped.length <= k) return deduped.map((entry) => entry.hit)
+
+  const cap = Math.max(1, Math.ceil(k / 2))
+  const perDoc = new Map<string, number>()
+  const picked: Array<{ hit: T; rank: number }> = []
+  const skipped: Array<{ hit: T; rank: number }> = []
+  for (const entry of deduped) {
+    const doc = entry.hit.documentId ?? ''
+    const count = perDoc.get(doc) ?? 0
+    if (picked.length < k && count < cap) {
+      picked.push(entry)
+      perDoc.set(doc, count + 1)
+    } else {
+      skipped.push(entry)
+    }
+  }
+  for (const entry of skipped) {
+    if (picked.length >= k) break
+    picked.push(entry)
+  }
+  return picked.sort((a, b) => a.rank - b.rank).map((entry) => entry.hit)
+}
+
+/** Character budget for retrieved context pasted into an answer prompt. */
+export const MAX_CONTEXT_CHARS = 12_000
+
+/**
+ * Trim ranked hits to a context budget by dropping the lowest-ranked
+ * WHOLE chunks. A chunk is never cut mid-text (a half chunk reads as
+ * evidence for things it does not say), and trimming stops at the
+ * first chunk that does not fit rather than skipping to a smaller,
+ * lower-ranked one. The top chunk is always kept whole, even if it
+ * alone exceeds the budget — dropping it would fake "no evidence".
+ */
+export function trimToContextBudget<T extends { text: string }>(
+  ranked: readonly T[],
+  maxChars: number = MAX_CONTEXT_CHARS,
+): T[] {
+  const kept: T[] = []
+  let used = 0
+  for (const hit of ranked) {
+    const cost = hit.text.length + 2
+    if (kept.length > 0 && used + cost > maxChars) break
+    kept.push(hit)
+    used += cost
+  }
+  return kept
+}
+
+/**
+ * Partial-evidence rule for grounded answer prompts: passages that
+ * cover only part of a multi-part question must produce a partial
+ * answer that names the uncovered part, never a complete-sounding
+ * answer built on half the evidence.
+ */
+export const PARTIAL_EVIDENCE_RULE =
+  'If the passages cover only part of the question, answer the part they cover and say plainly which part is not covered by the documents. Never present a partial answer as complete, and never fill the uncovered part from general knowledge.'
 
 /** Message used whenever a grounded question has no documents to stand on. */
 export const NO_DOCUMENTS_MESSAGE =

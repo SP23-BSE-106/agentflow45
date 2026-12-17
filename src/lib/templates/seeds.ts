@@ -99,7 +99,7 @@ export const TEMPLATE_SEEDS: TemplateRecord[] = [
     ['support', 'triage', 'knowledge'],
     definition('support-triage', 'Support Triage', [
       node('trigger_1', 'Customer Message', 'trigger', 'Receives the customer message.'),
-      node('rag_1', 'Search Support Docs', 'rag', 'Finds relevant passages in your support documents.', { topK: 3 }),
+      node('rag_1', 'Search Support Docs', 'rag', 'Finds relevant passages in your support documents.'),
       node('llm_1', 'Draft Reply', 'llm', 'Writes a reply grounded in the retrieved passages.', {
         systemPrompt: 'Answer only from the retrieved context. If the context does not cover the question, say so plainly and hand it to a person.',
       }),
@@ -160,7 +160,7 @@ export const TEMPLATE_SEEDS: TemplateRecord[] = [
     'data-sync',
     'Sheet Data Sync',
     'Reads rows from a spreadsheet, tidies them, and passes the clean rows on.',
-    'Automation',
+    'Data',
     ['sheets', 'sync', 'data'],
     definition('data-sync', 'Sheet Data Sync', [
       node('trigger_1', 'Start Sync', 'trigger', 'Starts the sync run.'),
@@ -178,7 +178,7 @@ export const TEMPLATE_SEEDS: TemplateRecord[] = [
     'approval-flow',
     'Approval Flow',
     'Takes a request, works out what it is asking for, and drafts it ready for a person to approve.',
-    'Automation',
+    'Approvals',
     ['approval', 'requests'],
     definition('approval-flow', 'Approval Flow', [
       node('trigger_1', 'New Request', 'trigger', 'Receives the request.'),
@@ -199,7 +199,7 @@ export const TEMPLATE_SEEDS: TemplateRecord[] = [
     ['research', 'brief', 'knowledge'],
     definition('research-brief', 'Research Brief', [
       node('trigger_1', 'Topic', 'trigger', 'Receives the research topic.'),
-      node('rag_1', 'Search Documents', 'rag', 'Finds relevant passages in your documents.', { topK: 5 }),
+      node('rag_1', 'Search Documents', 'rag', 'Finds relevant passages in your documents.'),
       node('llm_1', 'Write Brief', 'llm', 'Writes the brief from the retrieved passages.', {
         systemPrompt: 'Write a short brief from the retrieved context only. Say plainly when the documents do not cover a point.',
       }),

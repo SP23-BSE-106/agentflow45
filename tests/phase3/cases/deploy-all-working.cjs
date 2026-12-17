@@ -289,10 +289,9 @@ test('runs: GET /api/agents/[id]/runs returns only that agent’s rows', async (
   assert.strictEqual(body.runs.length, 2, JSON.stringify(body.runs))
   assert.ok(body.runs.every((r) => r.agentId === agentA.toHexString()))
   assert.strictEqual(body.runs.filter((r) => r.test === true).length, 1)
-  // The phase-3 fake has no aggregate, so the summary is empty here
-  // (the handler falls back to it); the live smoke proves the per-agent
-  // summary totals against real Mongo.
-  assert.strictEqual(body.summary.total, 0)
+  // Lane D: the fake has no aggregate, so the handler falls back to
+  // real countDocuments totals instead of fake zeros.
+  assert.strictEqual(body.summary.total, 2)
   const other = await getRunsByAgent(agentB.toHexString())
   assert.strictEqual(other.res.status, 200)
   assert.strictEqual(other.body.runs.length, 1)

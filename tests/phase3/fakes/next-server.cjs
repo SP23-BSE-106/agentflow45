@@ -9,7 +9,9 @@ class NextResponse extends Response {
   static json(data, init = {}) {
     return new NextResponse(JSON.stringify(data), {
       status: init.status ?? 200,
-      headers: { 'content-type': 'application/json' },
+      // Lane D: preserve caller headers (e.g. Allow on 405) — dropping
+      // them made honest-header code untestable.
+      headers: { 'content-type': 'application/json', ...(init.headers || {}) },
     })
   }
 

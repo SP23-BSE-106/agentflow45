@@ -29,6 +29,7 @@ type CostRun = {
 
 type AnalyticsPayload = {
   guest?: boolean;
+  truncated?: boolean;
   totals: {
     total: number;
     execTotal: number;
@@ -72,6 +73,8 @@ type AnalyticsPayload = {
 
 function formatUsd(value: number | null): string {
   if (value === null) return "cost unknown";
+  // A real sub-cent cost must not round to a fake $0.00.
+  if (value > 0 && value < 0.01) return "<$0.01";
   return `$${value.toFixed(2)}`;
 }
 
@@ -106,6 +109,12 @@ export function CostPanel() {
         <p className="text-sm text-[var(--muted)]">
           Counted from your own runs. {cost.ratesNote}
         </p>
+        {data.truncated && (
+          <p className="text-sm text-[var(--muted)]" role="note">
+            You have more runs than one report reads, so these figures cover your most
+            recent runs only — not your whole history.
+          </p>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -146,7 +155,7 @@ export function CostPanel() {
             <tbody>
               {cost.byAgent.map((agent) => (
                 <tr key={agent.agentId ?? "none"}>
-                  <td className="text-xs">{agent.agentName ?? "No agent"}</td>
+                  <td className="text-xs">{agent.agentName ?? "Agent name not recorded"}</td>
                   <td className="text-right font-mono text-xs tabular-nums">{formatUsd(agent.estimatedCostUsd)}</td>
                   <td className="text-right font-mono text-xs tabular-nums">{agent.knownCostRuns}</td>
                   <td className="text-right font-mono text-xs tabular-nums">{agent.unknownCostRuns}</td>
@@ -163,12 +172,12 @@ export function CostPanel() {
             Over the ${cost.thresholdUsd.toFixed(2)} cost flag ({cost.flagged.length})
           </h3>
           <p className="text-xs text-[var(--muted)]">
-            Report-only: flagged runs keep running. Lower the flag by passing a higher costThresholdUsd to /api/analytics.
+            Report-only: flagged runs keep running — this list only shows you which runs cost the most.
           </p>
           <ul className="space-y-1 text-xs">
             {cost.flagged.map((run) => (
               <li key={run.runId}>
-                {run.agentName ?? "Run"} · {run.model ?? "unknown model"} · {formatUsd(run.estimatedCostUsd)}
+                {run.agentName ?? "Agent name not recorded"} · {run.model ?? "unknown model"} · {formatUsd(run.estimatedCostUsd)}
               </li>
             ))}
           </ul>
@@ -191,7 +200,7 @@ export function CostPanel() {
               <tbody>
                 {cost.topRuns.map((run) => (
                   <tr key={run.runId}>
-                    <td className="text-xs">{run.agentName ?? run.runId.slice(0, 8)}</td>
+                    <td className="text-xs">{run.agentName ?? "Agent name not recorded"}</td>
                     <td className="text-xs text-[var(--muted)]">{run.model ?? "—"}</td>
                     <td className="text-right font-mono text-xs tabular-nums">
                       {formatUsd(run.estimatedCostUsd)}

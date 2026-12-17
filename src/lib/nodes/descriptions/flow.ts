@@ -236,22 +236,36 @@ export const respondToWebhookDescription: NodeDescription = {
 
 export const executeWorkflowDescription: NodeDescription = {
   name: 'executeWorkflow',
-  displayName: 'Execute Workflow',
-  group: ['transform'],
+  displayName: 'Ask another agent',
+  group: ['agent'],
   version: 1,
   inputs: ['main'],
   outputs: ['main'],
   properties: [
     {
       name: 'workflowId',
-      displayName: 'Workflow',
+      displayName: 'Agent to ask',
       type: 'string',
       default: '',
-      description: 'Which agent to ask. That agent runs its own flow and its answer becomes this step’s answer.',
+      description: 'Which of your agents to ask. It answers from its own documents, and this agent merges its answer into one complete reply. Your agent cannot ask itself.',
       required: true,
     },
+    {
+      name: 'question',
+      displayName: 'Question to ask',
+      type: 'string',
+      default: '',
+      description: 'Leave empty to ask the user\u2019s question exactly as they asked it. Fill this in only when this step should ask something more specific.',
+    },
+    {
+      name: 'alwaysAsk',
+      displayName: 'Ask even when my documents cover it',
+      type: 'boolean',
+      default: false,
+      description: 'Off (recommended): this agent answers from its own documents first and only asks the connected agent when its documents do not cover the question. On: ask every time, to combine both agents\u2019 answers.',
+    },
   ],
-  defaults: { name: 'Execute Workflow' },
+  defaults: { name: 'Ask another agent' },
   icon: 'run-flow',
-  description: 'Asks another agent to run its own flow and passes its answer on. An agent cannot ask itself, and agent calls nest at most two deep.',
+  description: 'Asks one of your other agents a question. This agent tries its own documents first and only asks when they do not cover the question; the other agent answers from its own documents, and this agent replies with one complete answer.',
 };

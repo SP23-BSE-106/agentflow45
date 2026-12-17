@@ -23,6 +23,9 @@ export type CreateTaskInput = {
   assignedByAgentId?: string
   dependsOnTaskIds?: string[]
   maxRetries?: number
+  /** Graph node this task executes — re-execute/resume key on this,
+   * never on the (collidable) title alone. */
+  nodeId?: string
 }
 
 /** Create a pending task. */
@@ -33,7 +36,8 @@ export async function createTask(input: CreateTaskInput): Promise<
   await ensureAgentTasksIndex(db)
 
   const now = new Date()
-  const task: Omit<AgentTask, '_id'> = {
+  const task: Omit<AgentTask, '_id'> & { nodeId?: string } = {
+    ...(input.nodeId ? { nodeId: input.nodeId } : {}),
     userId: input.userId,
     workflowRunId: input.workflowRunId,
     agentId: input.agentId,

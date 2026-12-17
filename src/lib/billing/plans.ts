@@ -12,10 +12,9 @@
  * through `checkEntitlement` (entitlements.ts). They are NEW: before
  * AF-020 the product had only the binary trial/Pro access gate, no
  * numeric limits. Two consequences worth knowing:
- * - The Free agent cap (10) tightens the BillingSection copy ("Create
- *   unlimited AI agents"). The cap must not be wired into agent
- *   creation until Zohaib confirms the number and the copy is updated
- *   (see REPORT.md, open product decision).
+ * - The caps are wired into agent creation, template install, execute,
+ *   knowledge-base upload, and the billing UI renders its
+ *   numbers from PLANS below so copy and enforcement cannot drift.
  * - A user over a limit gets a plain-words refusal from
  *   `checkEntitlement`, never a silent downgrade or a crash.
  */
@@ -29,7 +28,6 @@ export type PlanLimits = {
   /** Agents the user may own at once. */
   agents: number
   /** Seats in a team the user owns (1 = just the owner). */
-  teamSeats: number
   /** Knowledge-base documents (rag_documents) the user may own at once. */
   kbDocuments: number
 }
@@ -37,6 +35,12 @@ export type PlanLimits = {
 export type Plan = {
   id: PlanId
   name: string
+  /**
+   * Price of one paid term in cents. Pro is a one-time payment for 30
+   * days (PRO_PRICE_CENTS in payments.ts), not a monthly subscription.
+   */
+  priceCentsPer30Days: number
+  /** Legacy alias of priceCentsPer30Days; kept for existing readers. */
   priceCentsPerMonth: number
   limits: PlanLimits
 }
@@ -45,14 +49,16 @@ export const PLANS: Record<PlanId, Plan> = {
   free: {
     id: 'free',
     name: 'Free',
+    priceCentsPer30Days: 0,
     priceCentsPerMonth: 0,
-    limits: { runsPerMonth: 100, agents: 10, teamSeats: 1, kbDocuments: 25 },
+    limits: { runsPerMonth: 100, agents: 10, kbDocuments: 25 },
   },
   pro: {
     id: 'pro',
     name: 'Pro',
+    priceCentsPer30Days: 1900,
     priceCentsPerMonth: 1900,
-    limits: { runsPerMonth: 5000, agents: 100, teamSeats: 10, kbDocuments: 500 },
+    limits: { runsPerMonth: 5000, agents: 100, kbDocuments: 500 },
   },
 }
 

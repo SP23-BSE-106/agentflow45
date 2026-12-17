@@ -40,9 +40,6 @@ export default function DocsPage() {
   "output": "Pro costs $19 for 30 days of access as a one-time Stripe payment.",
   "model": "openai/gpt-4o",
   "provider": "OpenRouter (GPT-4o)",
-  "sources": [
-    { "text": "Pro costs $19 for 30 days of access as a one-time Stripe payment.", "similarity": 0.81 }
-  ],
   "executedAt": "2026-09-30T12:04:11.208Z"
 }`;
 
@@ -143,9 +140,10 @@ export default function DocsPage() {
               <p className="max-w-3xl text-sm leading-relaxed text-[var(--muted)]">
                 No account is needed to try AgentFlow itself: describe what you want, the AI builds the steps,
                 edit them on the canvas, and test them in the sandbox — your work lives in your own browser.
-                What still needs an account is saving a workflow to an account, uploading your files and
+                What still needs an account is saving an agent to an account, uploading your files and
                 chatting with them, app passwords and keys, and payments. The API key flow on this
-                page is one of those account parts: it needs an account, and sign-up and sign-in wiring comes later.
+                page is one of those account parts: create an account, then make an app password
+                under Settings.
               </p>
 
               <dl className="grid grid-cols-1 gap-x-6 pt-6 md:grid-cols-3">
@@ -159,7 +157,7 @@ export default function DocsPage() {
                 </div>
                 <div className="border-t border-[var(--border)] py-4">
                   <dt className="text-[11px] font-semibold uppercase tracking-[0.09em] text-[var(--muted)]">Response</dt>
-                  <dd className="mt-1 font-mono text-sm">JSON + sources[]</dd>
+                  <dd className="mt-1 font-mono text-sm">JSON (clean answer only)</dd>
                 </div>
               </dl>
             </div>
@@ -298,14 +296,23 @@ export default function DocsPage() {
                   short pieces and searched by meaning, so the agent answers from your files.
                 </li>
                 <li className="border-t border-[var(--border)] pt-3">
-                  <span className="font-semibold text-[var(--text)]">Sources</span>: the pieces of your files returned
-                  alongside the answer, each with a match score, so you can check where an answer came from.
+                  <span className="font-semibold text-[var(--text)]">Sources</span>: the pieces of your files an answer
+                  came from. You see them only in your own test views (the sandbox); answers sent to other
+                  apps or people carry the clean answer only, never your file pieces.
                 </li>
                 <li className="border-t border-[var(--border)] pt-3">
-                  <span className="font-semibold text-[var(--text)]">Workflow</span>: the steps you drew on the canvas,
-                  joined by lines. It is what you edit; without an account it is saved in your browser, and
-                  saving it to an account needs a login. Running it today means the agent answers using
-                  the files it found.
+                  <span className="font-semibold text-[var(--text)]">Connected agents</span>: add an
+                  &ldquo;Ask another agent&rdquo; step inside one agent and pick another of your agents.
+                  The first agent answers from its own documents first; only when they do not cover the
+                  question does it ask the connected agent, which answers from its own documents, and
+                  the first agent replies with one complete answer. In your sandbox you can see which
+                  agent was asked and what it answered; deployed answers stay clean, with no sources.
+                </li>
+                <li className="border-t border-[var(--border)] pt-3">
+                  <span className="font-semibold text-[var(--text)]">An agent&apos;s steps</span>: the steps you drew on the canvas,
+                  joined by lines — 118 kinds of step to pick from, including connections to 100 apps. It is what you edit;
+                  without an account it is saved in your browser, and saving it to an account needs a login.
+                  Running it executes those steps and returns the answer with a step-by-step record.
                 </li>
               </ul>
             </div>

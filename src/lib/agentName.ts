@@ -8,7 +8,9 @@
  * the browser, from a route handler and from the test suite.
  */
 
-import { deriveName, extractExplicitName } from './workflow/persona'
+import { deriveName, extractExplicitName, isGenericAgentName } from './workflow/persona'
+
+export { isGenericAgentName }
 
 /**
  * Collapse whitespace, trim, cap the length. Never returns a half-name.
@@ -72,12 +74,15 @@ export function agentNameFromPrompt(prompt: unknown, fallback = 'New Agent'): st
   const cleaned = cleanAgentName(prompt)
   if (!cleaned) return fallback
   const explicit = extractExplicitName(cleaned)
-  if (explicit) return explicit.slice(0, 80)
+  // Round 10: a workflow-derived/generic explicit name ("By This
+  // Workflow Agent") is not a proper name — derive from the prompt's
+  // content words instead (workflow/automation are stopwords there).
+  if (explicit && !isGenericAgentName(explicit)) return explicit.slice(0, 80)
   const derived = deriveName(cleaned)
   // deriveName's own default ('Helper Agent') means the prompt carried no
   // usable words at all — honour the caller's fallback instead of
   // inventing a name (emoji-only / punctuation-only prompts).
-  if (derived === 'Helper Agent') return fallback
+  if (derived === 'Helper Agent' || isGenericAgentName(derived)) return fallback
   return derived
 }
 

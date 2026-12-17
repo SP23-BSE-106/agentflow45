@@ -45,11 +45,14 @@ import { isAgentPaused } from '@/lib/agents/paused'
 import type { Agent } from '@/lib/mongo/agent'
 import { rateLimit, getClientIp } from '@/lib/rateLimit'
 import { runWorkflow } from '@/lib/workflow/runWorkflow'
-import { parseCron, isDue } from '@/lib/triggers/schedule'
+import { parseCron, dueSlotSince } from '@/lib/triggers/schedule'
 import { listDueWaitingExecutions } from '@/lib/execution/waitStore'
 import { resumeWaitingExecution, PausedResumeError } from '@/lib/execution/resume'
 import { PAUSED_MESSAGE } from '@/lib/agents/paused'
 import { itemsToText } from '@/lib/nodes/items'
+import { deploymentAnswerText } from '@/lib/workflow/sourceVisibility'
+import { recoverStaleJobs } from '@/lib/engine/queue'
+import { processNextJob } from '@/lib/engine/worker'
 
 export type ScheduleCheckResult = {
   checked: number
@@ -57,7 +60,18 @@ export type ScheduleCheckResult = {
   skipped: Array<{ agentId: string; reason: string }>
   errors: Array<{ agentId: string; error: string }>
   resumed: Array<{ executionId: string; workflowId: string; status: string; output?: string }>
+  queue: { recovered: number; processed: number; outcomes: string[]; remaining: number }
 }
+
+/** Most queue jobs one sweep will drain (the time budget usually bites first). */
+export const QUEUE_DRAIN_MAX_JOBS = 25
+/**
+ * Sweep time budget for starting queue jobs: schedules and wait-resumes
+ * already spent part of the 60s function limit, and one job can run
+ * up to its own 50s cap — only start a job early enough that the
+ * sweep itself stays honest about finishing.
+ */
+export const QUEUE_DRAIN_BUDGET_MS = 20_000
 
 function minuteBucket(date: Date): string {
   return date.toISOString().slice(0, 16) // YYYY-MM-DDTHH:mm
@@ -101,9 +115,10 @@ export async function triggersCheckPost(request: NextRequest): Promise<Response>
     return NextResponse.json({ error: 'Too many requests', retryAfterMs: checkRl.retryAfterMs }, { status: 429 })
   }
 
+  const sweepStartedAt = Date.now()
   const now = new Date()
   const bucket = minuteBucket(now)
-  const result: ScheduleCheckResult = { checked: 0, fired: [], skipped: [], errors: [], resumed: [] }
+  const result: ScheduleCheckResult = { checked: 0, fired: [], skipped: [], errors: [], resumed: [], queue: { recovered: 0, processed: 0, outcomes: [], remaining: 0 } }
 
   const agents = await db
     .collection('agents')
@@ -145,9 +160,31 @@ export async function triggersCheckPost(request: NextRequest): Promise<Response>
       continue
     }
 
-    let due = false
+    // Catch-up due check: the production sweep runs once a day, so
+    // exact-minute matching would never fire a 09:00 schedule. A slot
+    // due since the last fire (or in the last 24h for a schedule that
+    // has never fired) fires once, for the latest missed slot.
+    const lastFiredRaw = schedule?.lastFiredAt
+    const lastFired =
+      lastFiredRaw instanceof Date
+        ? lastFiredRaw
+        : typeof lastFiredRaw === 'string' && !Number.isNaN(Date.parse(lastFiredRaw))
+          ? new Date(lastFiredRaw)
+          : null
+    if (lastFired && minuteBucket(lastFired) === bucket) {
+      result.skipped.push({ agentId, reason: 'Already fired this minute' })
+      continue
+    }
+    let slot: Date | null = null
     try {
-      due = isDue(cron, now, timezone)
+      const setAtRaw = (schedule as { setAt?: unknown } | undefined)?.setAt
+      const setAt =
+        setAtRaw instanceof Date ? setAtRaw
+        : typeof setAtRaw === 'string' && !Number.isNaN(Date.parse(setAtRaw)) ? new Date(setAtRaw)
+        : agent.createdAt instanceof Date ? agent.createdAt
+        : null
+      const since = lastFired ?? setAt ?? new Date(now.getTime() - 24 * 60 * 60 * 1000)
+      slot = dueSlotSince(cron, since, now, timezone)
     } catch (error) {
       result.errors.push({
         agentId,
@@ -155,22 +192,39 @@ export async function triggersCheckPost(request: NextRequest): Promise<Response>
       })
       continue
     }
-    if (!due) {
+    if (!slot) {
       result.skipped.push({ agentId, reason: 'Not due' })
       continue
     }
 
-    const lastFired = schedule?.lastFiredAt
-    if (lastFired instanceof Date && minuteBucket(lastFired) === bucket) {
+    // Atomic claim: stamp lastFiredAt only if it is still older than
+    // this minute. Two concurrent sweeps cannot both fire — the loser
+    // matches 0 documents and skips. A failed stamp is a skip, never a
+    // fire-anyway (that was a duplicate-run path).
+    const minuteStart = new Date(now.getTime())
+    minuteStart.setUTCSeconds(0, 0)
+    let claimed = false
+    try {
+      const claim = await db.collection('agents').updateOne(
+        {
+          _id: agent._id,
+          $or: [
+            { 'schedule.lastFiredAt': { $exists: false } },
+            { 'schedule.lastFiredAt': { $lt: minuteStart } },
+            // Legacy string stamps never match a Date comparison.
+            { 'schedule.lastFiredAt': { $type: 'string' } },
+          ],
+        },
+        { $set: { 'schedule.lastFiredAt': now } },
+      )
+      claimed = claim.modifiedCount > 0
+    } catch {
+      claimed = false
+    }
+    if (!claimed) {
       result.skipped.push({ agentId, reason: 'Already fired this minute' })
       continue
     }
-
-    // Stamp first so a second call inside the same minute cannot fire twice.
-    await db
-      .collection('agents')
-      .updateOne({ _id: agent._id }, { $set: { 'schedule.lastFiredAt': now } })
-      .catch(() => undefined)
 
     try {
       const run = await runWorkflow({
@@ -183,7 +237,9 @@ export async function triggersCheckPost(request: NextRequest): Promise<Response>
         agentId,
         agentName,
         ok: run.ok,
-        output: run.ok ? run.output : undefined,
+        // Sources by mode: a schedule firing is deployment — the
+        // sweep's answer is clean; the run record keeps sources.
+        output: run.ok ? deploymentAnswerText(run.output, run.sources) : undefined,
         error: run.ok ? undefined : run.error || 'Workflow run failed',
       })
     } catch (error) {
@@ -209,7 +265,7 @@ export async function triggersCheckPost(request: NextRequest): Promise<Response>
         executionId: waiting.executionId,
         workflowId: waiting.workflowId,
         status: resumed.status,
-        output: itemsToText(resumed.output),
+        output: deploymentAnswerText(itemsToText(resumed.output)),
       })
     } catch (error) {
       // Pause holds waiting runs too (Job 8, R4): a held run is
@@ -224,6 +280,39 @@ export async function triggersCheckPost(request: NextRequest): Promise<Response>
         error: error instanceof Error ? error.message : 'Wait resume failed',
       })
     }
+  }
+
+  // ── Durable queue drain ──────────────────────────────────────────
+  // Nothing else in the deployment runs the worker: an async execute
+  // used to enqueue into a queue nobody processed. The sweep recovers
+  // stale leases and drains within a time budget (Lane B): the old
+  // hard cap of 5 jobs per daily sweep starved a backlog for days.
+  // Now it processes up to QUEUE_DRAIN_MAX_JOBS jobs while the sweep
+  // is inside its budget — the budget is checked BEFORE each job (a
+  // job already running cannot be interrupted, and each job is a full
+  // run with its own 50s cap), so the sweep never starts work it
+  // cannot finish inside the 60s function limit. `remaining` reports
+  // the honest backlog left for the next sweep.
+  try {
+    const recovered = await recoverStaleJobs({ now }, db)
+    result.queue.recovered = recovered.requeued + recovered.completed
+    const drainDeadline = sweepStartedAt + QUEUE_DRAIN_BUDGET_MS
+    for (let i = 0; i < QUEUE_DRAIN_MAX_JOBS; i++) {
+      if (Date.now() >= drainDeadline) break
+      const outcome = await processNextJob('triggers-check', {}, db)
+      if (!outcome.processed) break
+      result.queue.processed += 1
+      result.queue.outcomes.push(outcome.outcome)
+    }
+    result.queue.remaining = await db
+      .collection('execution_queue')
+      .countDocuments({ status: 'queued' })
+      .catch(() => 0)
+  } catch (error) {
+    result.errors.push({
+      agentId: '',
+      error: error instanceof Error ? `Queue drain failed: ${error.message}` : 'Queue drain failed',
+    })
   }
 
   return NextResponse.json(result)

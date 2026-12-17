@@ -12,7 +12,7 @@ import { z } from 'zod'
 import { IntegrationError } from '../errors'
 import { validateIntegrationCredentialFields } from '../credentials'
 import { getIntegration, registerIntegration } from '../registry'
-import { callJson, getDefaultTransport, withRetry } from '../transport'
+import { callJson, getDefaultTransport, isIdempotentMethod, withRetry } from '../transport'
 import { validateOperationInput, validateOperationOutput } from '../validate'
 import type { IntegrationAdapter, IntegrationCallContext, IntegrationResult } from '../types'
 import { buildUrl, requireCredentialField } from './shared'
@@ -125,7 +125,7 @@ export const telegramAdapter: IntegrationAdapter = {
           headers: body ? { 'Content-Type': 'application/json' } : {},
           body,
         }),
-      { maxRetries: ctx.maxRetries ?? adapter.maxRetries, baseMs: ctx.retryBaseMs ?? 200 },
+      { maxRetries: ctx.maxRetries ?? adapter.maxRetries, baseMs: ctx.retryBaseMs ?? 200, idempotent: isIdempotentMethod(method) },
     )
     const output = validateOperationOutput(op, result.json)
     if (!output.ok) {

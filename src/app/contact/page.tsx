@@ -125,16 +125,18 @@ export default function ContactPage() {
                 <Mail className="icon-sm text-[var(--accent)]" aria-hidden />
                 Email Channels
               </h2>
-              <p className="font-mono text-xs text-[var(--muted)]">support@agentflow.ai</p>
-              <p className="font-mono text-xs text-[var(--muted)]">info@agentflow.ai</p>
+              <p className="text-xs leading-relaxed text-[var(--muted)]">
+                Use the form on this page — it emails the AgentFlow team directly.
+              </p>
             </div>
             <div className="ruled-row flex-col items-start gap-1">
               <h2 className="flex items-center gap-2 text-xs font-semibold">
                 <Clock className="icon-sm text-[var(--accent)]" aria-hidden />
-                Response Queue
+                Replies
               </h2>
               <p className="text-xs leading-relaxed text-[var(--muted)]">
-                We usually reply to all messages within 24 business hours.
+                Messages are read by the team; we reply to the email address you give
+                above. There is no guaranteed response time.
               </p>
             </div>
           </aside>

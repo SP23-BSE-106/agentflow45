@@ -51,7 +51,7 @@ export const PublicLayout: React.FC<{ children: React.ReactNode }> = ({ children
                     href="/workflow-builder"
                     className="text-muted hover:text-accent transition-colors"
                   >
-                    Workflow Builder
+                    Agent Builder
                   </Link>
                 </li>
                 <li>

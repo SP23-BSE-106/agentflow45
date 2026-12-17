@@ -1,21 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { readJsonObject } from '@/lib/api/body'
+import { logError } from '@/lib/api/errors'
 
 import { getDb } from '@/lib/mongo/mongo'
-import { rateLimit } from '@/lib/rateLimit'
+import { getClientIp, rateLimit } from '@/lib/rateLimit'
 import { hashToken, newToken } from '@/lib/auth/tokens'
+import { asString } from '@/lib/auth/validation'
+import { publicOrigin } from '@/lib/publicOrigin'
 import { sendEmail } from '@/utils/mailer'
 
 export async function POST(request: NextRequest) {
-  const body = (await request.json().catch(() => ({}))) as { email?: string }
-  const email = (body.email || '').trim().toLowerCase()
+  const parsedBody = await readJsonObject(request, 16384)
+  if (!parsedBody.ok) return parsedBody.response
+  const body = parsedBody.body as { email?: string }
+  const email = asString(body.email).trim().toLowerCase()
 
   if (!email) {
     return NextResponse.json({ error: 'Missing email' }, { status: 400 })
   }
 
   const rl = await rateLimit(`auth:forgot-password:${email}`, { windowMs: 60_000, max: 5 })
-  if (!rl.ok) {
-    return NextResponse.json({ error: 'Too many requests', retryAfterMs: rl.retryAfterMs }, { status: 429 })
+  const ipRl = await rateLimit(`auth:forgot-password:ip:${getClientIp(request)}`, { windowMs: 60_000, max: 60 })
+  if (!rl.ok || !ipRl.ok) {
+    return NextResponse.json(
+      { error: 'Too many requests', retryAfterMs: rl.ok ? ipRl.retryAfterMs : rl.retryAfterMs },
+      { status: 429 },
+    )
   }
 
   const db = await getDb()
@@ -42,12 +52,10 @@ export async function POST(request: NextRequest) {
     },
   )
 
-  const forwardedProto = request.headers.get('x-forwarded-proto')
-  const forwardedHost = request.headers.get('x-forwarded-host')
-  const origin =
-    forwardedProto && forwardedHost
-      ? `${forwardedProto.split(',')[0].trim()}://${forwardedHost.split(',')[0].trim()}`
-      : new URL(request.url).origin
+  // publicOrigin, never raw x-forwarded-host: a caller who can choose
+  // the host in a reset link mailed to the victim gets the token when
+  // the victim clicks it (host-header poisoning).
+  const origin = publicOrigin(request)
 
   const resetUrl = `${origin}/reset-password?token=${passwordResetToken}`
 
@@ -69,7 +77,7 @@ export async function POST(request: NextRequest) {
     // Mail failure must not leak whether the account exists (a 500 for a
     // real user and a 200 for an unknown one would do exactly that), so the
     // response stays the generic success. The token stays valid for retry.
-    console.error('[forgot-password] could not send reset email:', error)
+    logError('[forgot-password] could not send reset email:', error)
   }
 
   return NextResponse.json({ success: true })

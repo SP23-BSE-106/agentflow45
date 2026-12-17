@@ -21,7 +21,7 @@
 
 import { getDb } from '@/lib/mongo/mongo'
 import { cosineSimilarity, EMBEDDING_DIMENSION, EMBEDDING_MODEL } from './embeddings'
-import { filterGroundedHits, parseTopK } from './grounding'
+import { filterGroundedHits, parseTopK, selectDiverseHits } from './grounding'
 import { decryptChunkText } from '@/lib/rag/chunkCrypto'
 import { sleep } from '@/lib/sleep'
 
@@ -242,12 +242,18 @@ async function exactCosineSearch(
   // point, so no caller can forget it and answer from an irrelevant chunk.
   // Decrypt AFTER top-K selection: text is never needed for scoring
   // (vectors only), so only the returned hits pay the decrypt cost.
-  const hits = filterGroundedHits(
-    chunks
-      .filter((chunk) => usableEmbedding(chunk.embedding))
-      .map((chunk) => toHit(chunk, cosineSimilarity(queryVector, chunk.embedding as number[])))
-      .sort((a, b) => b.similarity - a.similarity),
-  ).slice(0, topK)
+  // Combine across documents (selectDiverseHits): de-duplicate and
+  // soft-cap per document so one document's near-duplicate chunks
+  // cannot crowd another relevant document out of topK.
+  const hits = selectDiverseHits(
+    filterGroundedHits(
+      chunks
+        .filter((chunk) => usableEmbedding(chunk.embedding))
+        .map((chunk) => toHit(chunk, cosineSimilarity(queryVector, chunk.embedding as number[])))
+        .sort((a, b) => b.similarity - a.similarity),
+    ),
+    topK,
+  )
   return hits.map((hit) => ({ ...hit, text: decryptChunkText(hit.text) }))
 }
 
@@ -304,6 +310,10 @@ export async function searchChunks(options: {
       const filter: Record<string, unknown> = { userId }
       if (scopedIds !== undefined) filter.documentId = { $in: scopedIds }
       else if (documentId) filter.documentId = documentId
+      // Over-fetch candidates: the diverse combine below needs a pool
+      // wider than topK, or a second document ranked just below topK
+      // could never displace the first document's near-duplicates.
+      const candidateLimit = Math.min(50, Math.max(topK * 4, topK))
       const rows = (await db
         .collection(CHUNKS_COLLECTION)
         .aggregate([
@@ -312,8 +322,8 @@ export async function searchChunks(options: {
               index: VECTOR_INDEX_NAME,
               path: 'embedding',
               queryVector: options.queryVector,
-              numCandidates: Math.max(topK * 20, 100),
-              limit: topK,
+              numCandidates: Math.max(candidateLimit * 20, 100),
+              limit: candidateLimit,
               filter,
             },
           },
@@ -328,11 +338,14 @@ export async function searchChunks(options: {
         ])
         .toArray()) as unknown as Array<RawChunk & { score?: number }>
 
-      const hits = filterGroundedHits(
-        rows
-          .map((row) => toHit(row, 2 * Number(row.score ?? 0) - 1))
-          .sort((a, b) => b.similarity - a.similarity),
-      ).slice(0, topK)
+      const hits = selectDiverseHits(
+        filterGroundedHits(
+          rows
+            .map((row) => toHit(row, 2 * Number(row.score ?? 0) - 1))
+            .sort((a, b) => b.similarity - a.similarity),
+        ),
+        topK,
+      )
 
       // An empty ANN result right after an upload means the index has not
       // picked the new documents up yet — fall back so nothing is missed.

@@ -1,19 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 
+import { getClientIp, rateLimit } from "@/lib/rateLimit";
+import { publicOrigin } from "@/lib/publicOrigin";
+
 const GOOGLE_AUTHORIZATION_ENDPOINT =
   "https://accounts.google.com/o/oauth2/v2/auth";
 
 function getGoogleRedirectUri(request: NextRequest, envValue?: string) {
-  const requestUrl = new URL(request.url);
-  const forwardedProto = request.headers.get("x-forwarded-proto");
-  const forwardedHost = request.headers.get("x-forwarded-host");
-
-  const origin = forwardedProto && forwardedHost
-    ? `${forwardedProto.split(",")[0].trim()}://${forwardedHost.split(",")[0].trim()}`
-    : requestUrl.origin;
-
-  return envValue?.trim() || `${origin}/api/auth/google/callback`;
+  // publicOrigin applies the trusted-proxy rule; raw x-forwarded-host
+  // would let a caller choose the OAuth redirect host.
+  return envValue?.trim() || `${publicOrigin(request)}/api/auth/google/callback`;
 }
 
 export async function GET(request: NextRequest) {
@@ -25,8 +22,16 @@ export async function GET(request: NextRequest) {
 
   if (!GOOGLE_CLIENT_ID) {
     return NextResponse.json(
-      { error: "Missing Google OAuth environment variables" },
-      { status: 500 }
+      { error: "Google sign-in is not set up on this server yet. Use your email and password instead." },
+      { status: 503 }
+    );
+  }
+
+  const rl = await rateLimit(`auth:google-start:ip:${getClientIp(request)}`, { windowMs: 60_000, max: 60 });
+  if (!rl.ok) {
+    return NextResponse.json(
+      { error: "Too many requests", retryAfterMs: rl.retryAfterMs },
+      { status: 429 }
     );
   }
 

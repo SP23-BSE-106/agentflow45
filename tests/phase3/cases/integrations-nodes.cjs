@@ -355,7 +355,7 @@ test('integrations routes: refresh swaps the access token; Slack refresh honestl
   assert.strictEqual(slackRes.status, 501)
 })
 
-test('integrations routes: disconnect revokes at the provider and deletes the row', async () => {
+test('integrations routes: disconnect revokes at the provider and detaches the row', async () => {
   asUserA()
   await saveCredential(USER_A, 'slackBotToken', 'team slack', SLACK_FIELDS)
   const stub = createStubTransport([
@@ -367,7 +367,12 @@ test('integrations routes: disconnect revokes at the provider and deletes the ro
       params: Promise.resolve({ provider: 'slack' }),
     })
     assert.strictEqual(res.status, 200)
-    assert.deepStrictEqual(await readJson(res), { success: true, disconnected: true, revoked: true })
+    const delBody = await readJson(res)
+    assert.strictEqual(delBody.success, true)
+    assert.strictEqual(delBody.disconnected, true)
+    assert.strictEqual(delBody.detached, true, 'disconnect detaches, never deletes')
+    assert.strictEqual(delBody.revoked, true)
+    assert.ok(typeof delBody.note === 'string' && delBody.note.includes('revoked'))
     const status = await providerRoute.GET(req('http://test/api/integrations/slack', { method: 'GET' }), {
       params: Promise.resolve({ provider: 'slack' }),
     })

@@ -15,7 +15,7 @@ import { z } from 'zod'
 import { IntegrationError, normalizeProviderError, normalizeTransportError } from '../errors'
 import { validateIntegrationCredentialFields } from '../credentials'
 import { getIntegration, registerIntegration } from '../registry'
-import { getDefaultTransport, withRetry } from '../transport'
+import { getDefaultTransport, isIdempotentMethod, withRetry } from '../transport'
 import { paginationInput, validateOperationInput, validateOperationOutput } from '../validate'
 import type { IntegrationAdapter, IntegrationCallContext, IntegrationResult, IntegrationTransport } from '../types'
 import { authorizedJson, buildUrl, requireCredentialField } from './shared'
@@ -101,7 +101,11 @@ async function slackCall(opts: {
 }): Promise<Record<string, unknown>> {
   return withRetry(
     async () => assertSlackOk(await authorizedJson(PROVIDER, opts)),
-    { maxRetries: opts.maxRetries ?? 3, baseMs: opts.retryBaseMs ?? 200 },
+    {
+      maxRetries: opts.maxRetries ?? 3,
+      baseMs: opts.retryBaseMs ?? 200,
+      idempotent: isIdempotentMethod(opts.method),
+    },
   )
 }
 
@@ -231,7 +235,7 @@ export const slackAdapter: IntegrationAdapter = {
           }
           return raw
         },
-        { maxRetries: retry.maxRetries, baseMs: retry.retryBaseMs ?? 200 },
+        { maxRetries: retry.maxRetries, baseMs: retry.retryBaseMs ?? 200, idempotent: false },
       )
       if (res.text.trim() !== 'ok') {
         throw new IntegrationError(PROVIDER, 'provider', 'Slack webhook did not confirm the message.')

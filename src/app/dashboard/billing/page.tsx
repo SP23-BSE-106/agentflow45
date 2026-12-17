@@ -4,30 +4,41 @@ import * as React from 'react';
 import { CreditCard } from 'lucide-react';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { BillingSection } from '@/components/billing/BillingSection';
+import { PLANS } from '@/lib/billing/plans';
 
 type UsageFigure = { used: number; limit: number };
 
 type BillingSummary = {
   plan: 'free' | 'pro';
-  limits: { runsPerMonth: number; agents: number; teamSeats: number; kbDocuments: number };
+  limits: { runsPerMonth: number; agents: number; kbDocuments: number };
   usage: {
     plan: string;
     runs: UsageFigure;
     agents: UsageFigure;
-    teamSeats: UsageFigure;
     kbDocuments: UsageFigure;
   };
   month: string;
   subscription: { plan: string | null; status: string | null; endsAt: string | null; notice: string | null };
-  teamId: string | null;
 };
 
 const USAGE_ROWS: Array<{ key: keyof BillingSummary['usage']; label: string; hint: string }> = [
-  { key: 'runs', label: 'Runs this month', hint: 'Workflow runs started' },
+  { key: 'runs', label: 'Runs this month', hint: 'Agent runs started' },
   { key: 'agents', label: 'Agents', hint: 'Agents you own' },
-  { key: 'teamSeats', label: 'Team seats', hint: 'Seats in teams you own' },
   { key: 'kbDocuments', label: 'Knowledge-base documents', hint: 'Documents in your knowledge bases' },
 ];
+
+const STATUS_LABEL: Record<string, string> = {
+  active: 'active',
+  trialing: 'free trial',
+  canceled: 'ends at period end',
+  expired: 'expired',
+  past_due: 'payment failed — Pro paused',
+  unpaid: 'payment failed — Pro paused',
+  incomplete: 'payment incomplete — Pro paused',
+  incomplete_expired: 'payment incomplete — Pro paused',
+  pending_approval: 'payment being checked',
+  disputed: 'payment disputed — Pro paused',
+};
 
 /** "2026-11" (the billing month key) → "November 2026". A key that does
  *  not parse is shown as-is — never a wrong date. */
@@ -79,6 +90,10 @@ export default function BillingPage() {
           </div>
         )}
 
+        {!summary && !error && (
+          <p className="text-xs text-[var(--muted)]">Loading your plan and usage…</p>
+        )}
+
         {summary?.subscription.notice && (
           <div className="notice notice-warn" role="alert">
             {summary.subscription.notice}
@@ -93,7 +108,9 @@ export default function BillingPage() {
                 <h4 className="text-lg font-semibold text-[var(--text)] mt-1">
                   {summary.plan === 'pro' ? 'AgentFlow Pro' : 'Free'}
                   {summary.subscription.status ? (
-                    <span className="text-xs text-[var(--muted)] font-normal"> · {summary.subscription.status}</span>
+                    <span className="text-xs text-[var(--muted)] font-normal">
+                      {' '}· {STATUS_LABEL[summary.subscription.status] ?? summary.subscription.status}
+                    </span>
                   ) : null}
                 </h4>
               </div>
@@ -115,7 +132,7 @@ export default function BillingPage() {
                         {over ? ' — limit reached' : ''}
                       </span>
                     </div>
-                    <div className="h-2 rounded border border-[var(--border)] bg-[var(--surface-2)] overflow-hidden" role="progressbar" aria-valuenow={figure.used} aria-valuemax={figure.limit} aria-label={row.label}>
+                    <div className="h-2 rounded border border-[var(--border)] bg-[var(--surface-2)] overflow-hidden" role="progressbar" aria-valuenow={Math.min(figure.used, figure.limit)} aria-valuemax={figure.limit} aria-label={row.label}>
                       <div className="h-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
                     </div>
                   </li>
@@ -124,7 +141,7 @@ export default function BillingPage() {
             </ul>
             <p className="text-xs text-[var(--muted)] mt-4">
               {summary.plan === 'free'
-                ? 'On the Free plan. Upgrade to Pro for 5,000 runs a month, 100 agents, 10 team seats and 500 knowledge-base documents.'
+                ? `On the Free plan. Upgrade to Pro for ${PLANS.pro.limits.runsPerMonth.toLocaleString('en-GB')} runs a month, ${PLANS.pro.limits.agents} agents and ${PLANS.pro.limits.kbDocuments} knowledge-base documents.`
                 : 'On the Pro plan — the highest plan.'}
             </p>
           </div>

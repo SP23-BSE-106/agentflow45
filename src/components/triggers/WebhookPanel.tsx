@@ -187,8 +187,8 @@ export function WebhookPanel({
       <p className="text-[11px] text-[var(--muted)]">
         A webhook is an address you give to another app. Whenever that app
         sends a message to the address, this agent runs with that message as
-        its input. For example, paste the live address into an automation
-        tool, WhatsApp Business, or any app that can send a web message, and every message
+        its input. For example, paste the live address into another
+        app, WhatsApp Business, or any app that can send a web message, and every message
         it sends will start {agentName}.
       </p>
 
@@ -264,7 +264,7 @@ export function WebhookPanel({
       <div className="space-y-1.5">
         <p className="text-[11px] font-semibold text-[var(--text)]">Live address — for other apps to use</p>
         <p className="text-[11px] text-[var(--muted)]">
-          This is the address to paste into an automation tool, WhatsApp Business, or
+          This is the address to paste into another app, WhatsApp Business, or
           another app. It only works while the agent is active
           {agentStatus === "active" ? " — this agent is active." : " — this agent is not active yet, so messages sent now will be refused."}
         </p>

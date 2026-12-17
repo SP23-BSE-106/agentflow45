@@ -1,7 +1,7 @@
 /**
  * Billing API tests (AF-020).
  *
- * GET /api/billing: login-only, owner-only, team billing owner-only,
+ * GET /api/billing: login-only, owner-only,
  * usage vs limits for the month. The last two tests bridge the
  * EXISTING signed Stripe webhook (stripe.cjs / subscription.cjs own
  * the webhook contract itself) to this route: after a signed payment
@@ -92,13 +92,12 @@ test('billing: free user sees plan, limits and zero usage', async () => {
   assert.strictEqual(res.status, 200)
   const body = await readJson(res)
   assert.strictEqual(body.plan, 'free')
-  assert.deepStrictEqual(body.limits, { runsPerMonth: 100, agents: 10, teamSeats: 1, kbDocuments: 25 })
+  assert.deepStrictEqual(body.limits, { runsPerMonth: 100, agents: 10, kbDocuments: 25 })
   assert.deepStrictEqual(body.usage.runs, { used: 0, limit: 100 })
   assert.deepStrictEqual(body.usage.agents, { used: 0, limit: 10 })
-  assert.deepStrictEqual(body.usage.teamSeats, { used: 0, limit: 1 })
   assert.deepStrictEqual(body.usage.kbDocuments, { used: 0, limit: 25 })
   assert.strictEqual(body.subscription.notice, null)
-  assert.strictEqual(body.teamId, null)
+  assert.ok(!('teamId' in body), 'no team scope in billing summary')
 })
 
 test('billing: usage counts only the caller\'s rows', async () => {
@@ -148,62 +147,20 @@ test('billing: usage at the run limit shows 100 of 100', async () => {
   assert.deepStrictEqual(body.usage.runs, { used: 100, limit: 100 })
 })
 
-test('billing: unknown team is 404, a team the caller does not own is 403', async () => {
+test('billing: historical team-scoped usage rows still count for the user; teamId param is ignored', async () => {
   asUserA()
   await seedUser(USER_A)
-  const unknown = new ObjectId().toString()
-  assert.strictEqual((await getBilling(`http://localhost:3000/api/billing?teamId=${unknown}`)).status, 404)
-  const teamId = new ObjectId()
-  await dbFake.__db.collection('teams').insertOne({
-    _id: teamId,
-    name: 'Someone else\'s team',
-    ownerId: USER_B,
-    createdAt: new Date(),
+  // Rows written before Teams was removed may carry a legacy teamId.
+  await dbFake.__db.collection('usage_records').insertOne({
+    userId: USER_A, teamId: new ObjectId().toString(), kind: 'run', amount: 1,
+    month: new Date().toISOString().slice(0, 7), createdAt: new Date(),
   })
-  await dbFake.__db.collection('team_memberships').insertOne({
-    teamId: teamId.toString(),
-    userId: USER_B,
-    role: 'owner',
-    addedAt: new Date(),
-  })
-  const res = await getBilling(`http://localhost:3000/api/billing?teamId=${teamId.toString()}`)
-  assert.strictEqual(res.status, 403)
-  const body = await readJson(res)
-  assert.ok(body.error.includes('team owner'), body.error)
-})
-
-test('billing: the team owner sees team usage and team seats', async () => {
-  asUserA()
-  await seedUser(USER_A)
-  const teamId = new ObjectId()
-  await dbFake.__db.collection('teams').insertOne({
-    _id: teamId,
-    name: 'My team',
-    ownerId: USER_A,
-    createdAt: new Date(),
-  })
-  await dbFake.__db.collection('team_memberships').insertOne({
-    teamId: teamId.toString(),
-    userId: USER_A,
-    role: 'owner',
-    addedAt: new Date(),
-  })
-  await dbFake.__db.collection('team_memberships').insertOne({
-    teamId: teamId.toString(),
-    userId: USER_B,
-    role: 'member',
-    addedAt: new Date(),
-  })
-  await recordUsage(dbFake.__db, { userId: USER_A, teamId: teamId.toString(), kind: 'run' })
-  await recordUsage(dbFake.__db, { userId: USER_A, teamId: teamId.toString(), kind: 'run' })
-  await recordUsage(dbFake.__db, { userId: USER_A, teamId: teamId.toString(), kind: 'run' })
   await recordUsage(dbFake.__db, { userId: USER_A, kind: 'run' })
-  const res = await getBilling(`http://localhost:3000/api/billing?teamId=${teamId.toString()}`)
+  const res = await getBilling(`http://localhost:3000/api/billing?teamId=${new ObjectId().toString()}`)
   assert.strictEqual(res.status, 200)
   const body = await readJson(res)
-  assert.strictEqual(body.teamId, teamId.toString())
-  assert.deepStrictEqual(body.usage.runs, { used: 3, limit: 100 })
-  assert.deepStrictEqual(body.usage.teamSeats, { used: 2, limit: 1 })
+  assert.deepStrictEqual(body.usage.runs, { used: 2, limit: 100 })
+  assert.ok(!('teamSeats' in body.usage), 'no team seats in usage')
 })
 
 test('billing: after a signed payment failure the summary shows past due', async () => {

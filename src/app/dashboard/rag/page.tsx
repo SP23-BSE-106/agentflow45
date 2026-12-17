@@ -26,6 +26,10 @@ export default function DocumentCenterPage() {
   const [uploadProgress, setUploadProgress] = React.useState(0);
   const [documents, setDocuments] = React.useState<DocumentItem[]>([]);
   const [loading, setLoading] = React.useState(true);
+  // A failed list load must not render as an empty library ("No files
+  // yet") — that hid server errors behind a fake empty state.
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = React.useState<string | null>(null);
 
   // Search Test State
   const [testQuery, setTestQuery] = React.useState("");
@@ -55,9 +59,17 @@ export default function DocumentCenterPage() {
       if (res.ok) {
         const data = await res.json();
         setDocuments(data.documents || []);
+        setLoadError(null);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setLoadError(
+          (typeof data?.error === "string" && data.error) ||
+            "Your files could not be loaded. Refresh the page to try again.",
+        );
       }
     } catch (err) {
       console.error("Failed to fetch RAG documents", err);
+      setLoadError("Your files could not be loaded. Check your connection and refresh.");
     } finally {
       setLoading(false);
     }
@@ -74,9 +86,9 @@ export default function DocumentCenterPage() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to delete document");
-      fetchDocuments();
+      await fetchDocuments();
     } catch (err) {
-      alert("Error deleting document: " + (err instanceof Error ? err.message : String(err)));
+      setLoadError("That file could not be deleted: " + (err instanceof Error ? err.message : "please try again."));
     } finally {
       setDeletingId(null);
     }
@@ -86,18 +98,50 @@ export default function DocumentCenterPage() {
     setIsReindexing(true);
     setReindexMessage(null);
     try {
+      // POST only STARTS the job (202 + jobId); it does not finish it.
+      // The old code read data.reindexed off that response and announced
+      // "Re-read undefined of N files" before any work had happened.
       const res = await fetch("/api/rag/reindex", { method: "POST" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Reindex failed");
+      if (!data.total) {
+        setReindexMessage("Nothing to re-read yet — add a file first.");
+        return;
+      }
+      setReindexMessage(`Re-reading your files… 0 of ${data.total} pieces done.`);
+      // Poll until the job reaches a terminal state (bounded: ~4 minutes).
+      for (let attempt = 0; attempt < 120; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const poll = await fetch(
+          `/api/rag/reindex?jobId=${encodeURIComponent(String(data.jobId))}`,
+        );
+        const job = await poll.json().catch(() => ({}));
+        if (!poll.ok) throw new Error(job.error || "Could not check re-reading progress.");
+        if (job.status === "running") {
+          setReindexMessage(
+            `Re-reading your files… ${job.reindexed ?? 0} of ${job.total ?? data.total} pieces done.`,
+          );
+          continue;
+        }
+        if (job.status === "failed") {
+          throw new Error(job.error || "Re-reading failed. Try again.");
+        }
+        setReindexMessage(
+          job.failed > 0
+            ? `Re-read ${job.reindexed} of ${job.total} pieces. ${job.failed} piece(s) could not be re-read.`
+            : `Re-read ${job.reindexed} of ${job.total} pieces.`,
+        );
+        fetchDocuments();
+        return;
+      }
       setReindexMessage(
-        `Re-read ${data.reindexed} of ${data.total} files.`
+        "Re-reading is taking longer than expected — it is still running in the background. Refresh in a minute to see the result.",
       );
-      fetchDocuments();
     } catch (err) {
       setReindexMessage("Error: " + (err instanceof Error ? err.message : String(err)));
     } finally {
       setIsReindexing(false);
-      setTimeout(() => setReindexMessage(null), 8000);
+      setTimeout(() => setReindexMessage(null), 12000);
     }
   };
 
@@ -158,7 +202,7 @@ export default function DocumentCenterPage() {
 
       // Read as text first: a Vercel gateway/timeout page is HTML, and calling
       // `res.json()` on it throws a confusing "Unexpected token" error.
-      let data: { error?: string } = {};
+      let data: { error?: string; duplicate?: boolean; duplicateName?: string | null } = {};
       try {
         data = response.body ? JSON.parse(response.body) : {};
       } catch {
@@ -174,9 +218,14 @@ export default function DocumentCenterPage() {
       }
 
       setUploadProgress(100);
+      setUploadNotice(
+        data.duplicate
+          ? `Added — but identical content was already in your files${data.duplicateName ? ` as "${data.duplicateName}"` : ""}. You can delete one copy.`
+          : null,
+      );
       fetchDocuments();
     } catch (err: unknown) {
-      alert("Error uploading document: " + (err instanceof Error ? err.message : String(err)));
+      setLoadError("That file could not be added: " + (err instanceof Error ? err.message : "please try again."));
     } finally {
       setIsUploading(false);
       setUploadPhase("idle");
@@ -196,7 +245,9 @@ export default function DocumentCenterPage() {
       const res = await fetch("/api/rag/query", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: testQuery, topK: 3 }),
+        // No topK: the server resolves the saved workspace
+        // default. A hardcoded topK here silently overrode it.
+        body: JSON.stringify({ query: testQuery }),
       });
 
       // Text first: an HTML gateway page makes res.json() throw a cryptic
@@ -269,14 +320,14 @@ export default function DocumentCenterPage() {
             <span className="text-[11px] font-semibold text-[var(--muted)] uppercase tracking-wider flex items-center gap-1.5">
               <FileText className="icon-xs" /> Files
             </span>
-            <div className="text-2xl font-semibold text-[var(--text)] font-mono">{loading ? "…" : documents.length}</div>
+            <div className="text-2xl font-semibold text-[var(--text)] font-mono">{loading ? "…" : loadError ? "—" : documents.length}</div>
           </div>
           <div className="space-y-1 min-w-0">
             <span className="text-[11px] font-semibold text-[var(--muted)] uppercase tracking-wider flex items-center gap-1.5">
               <Cpu className="icon-xs" /> Pieces your agents can read
             </span>
             <div className="text-2xl font-semibold text-[var(--text)] font-mono">
-              {documents.reduce((acc, doc) => acc + doc.chunks, 0)}
+              {loading ? "…" : loadError ? "—" : documents.reduce((acc, doc) => acc + doc.chunks, 0)}
             </div>
           </div>
           <div className="space-y-1 min-w-0">
@@ -297,13 +348,17 @@ export default function DocumentCenterPage() {
               {/* Drop a file onto this area, or tap it to browse — same
                   upload path as the old "Click to add a file" button. */}
               <DropZone
-                accept=".txt,.pdf,.md"
+                accept=".txt,.pdf,.md,.json,.csv"
                 disabled={isUploading}
                 onFiles={(files) => void handleFileUpload(files[0] ?? null)}
                 title="Drop a file here, or tap to browse"
-                hint="PDF, TXT, and MD files work here — up to 20 MB"
+                hint="PDF, TXT, MD, JSON, and CSV files work here — up to 20 MB. Very long documents may need splitting."
                 testId="rag-dropzone"
               />
+
+              {uploadNotice && !isUploading && (
+                <div className="notice mt-4" role="status">{uploadNotice}</div>
+              )}
 
               {isUploading && (
                 <div className="mt-4 space-y-2">
@@ -401,7 +456,7 @@ export default function DocumentCenterPage() {
                     <div key={i} className="ruled-row space-y-1">
                       <div className="flex justify-between gap-2 text-[11px] font-mono">
                         <span className="text-[var(--muted)]">Result #{i + 1}</span>
-                        <span className="text-[var(--accent)] font-semibold">{(r.similarity * 100).toFixed(1)}% match</span>
+                        <span className="text-[var(--accent)] font-semibold">{Math.max(0, Math.min(100, r.similarity * 100)).toFixed(1)}% match</span>
                       </div>
                       <p className="text-[var(--muted)] text-xs leading-relaxed">{r.text}</p>
                     </div>
@@ -429,6 +484,9 @@ export default function DocumentCenterPage() {
               </div>
             </div>
 
+            {loadError && (
+              <div className="notice notice-danger" role="alert">{loadError}</div>
+            )}
             <div className="overflow-x-auto">
               <table className="ledger-table">
                 <thead>
@@ -507,8 +565,10 @@ export default function DocumentCenterPage() {
                       <td colSpan={6} className="text-center py-8 text-xs text-[var(--muted)]">
                         {loading
                           ? "Loading your files..."
-                          : documents.length === 0
-                            ? "No files yet. Add your first file on the left — a PDF, a text file, or notes — and your agents will be able to read it."
+                          : loadError
+                            ? "Your files could not be loaded, so this list may be incomplete."
+                            : documents.length === 0
+                              ? "No files yet. Add your first file on the left — a PDF, a text file, or notes — and your agents will be able to read it."
                             : "Nothing matched that search. Try a different word."}
                       </td>
                     </tr>

@@ -34,6 +34,7 @@ import {
 import { resumeRun } from '@/lib/orchestration/orchestrator'
 import { runWorkflow } from '@/lib/workflow/runWorkflow'
 import { sleep } from '@/lib/sleep'
+import { isRetryableError } from '@/lib/orchestration/evaluator'
 
 export type JobOutcome = 'completed' | 'failed' | 'paused' | 'cancelled'
 
@@ -65,7 +66,9 @@ export async function defaultJobExecutor(job: QueueJob, db: Db): Promise<JobExec
     userId: job.userId,
     agentId: job.agentId,
     input: job.input,
-    topK: job.topK ?? 3,
+    // Absent job topK stays absent: runWorkflow resolves the
+    // saved workspace default instead of a pinned 3.
+    topK: job.topK,
     history: job.history ?? [],
     opening: job.opening ?? false,
   })
@@ -123,7 +126,9 @@ export async function processNextJob(
         userId: job.userId,
       })
       if (!run) throw new Error('Run not found')
-      if (['completed', 'success', 'cancelled', 'canceled'].includes(String(run.status))) {
+      const terminalStatuses = ['completed', 'success', 'cancelled', 'canceled', 'crashed',
+        ...(job.engine !== 'orchestrate' ? ['failed', 'error'] : [])]
+      if (terminalStatuses.includes(String(run.status))) {
         await completeJob(jobId, workerId, { status: String(run.status), runId: job.runId }, handleDb)
         return { processed: true, jobId, outcome: 'already-terminal' }
       }
@@ -146,12 +151,18 @@ export async function processNextJob(
 
     const failed = await failJob(jobId, workerId, result.error ?? 'Run failed', {
       baseBackoffMs: options?.baseBackoffMs,
+      retryable: isRetryableError(result.error ?? ''),
     }, handleDb)
     return { processed: true, jobId, outcome: failed.disposition }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Worker failed'
+    // A thrown executor error is infra/crash-shaped until proven
+    // permanent: retry it (checkpoint resume makes re-entry safe for
+    // orchestrate jobs). Clearly permanent refusals dead-letter.
+    const permanent = /not found|paused|invalid|unauthori[sz]ed|forbidden|not live/i.test(message)
     const failed = await failJob(jobId, workerId, message, {
       baseBackoffMs: options?.baseBackoffMs,
+      retryable: !permanent,
     }, handleDb)
     return { processed: true, jobId, outcome: failed.disposition }
   } finally {

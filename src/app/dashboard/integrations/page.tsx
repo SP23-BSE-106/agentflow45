@@ -15,6 +15,8 @@ type CatalogEntry = {
   credentialId: string | null;
   credentialName: string | null;
   credentialType: string;
+  tested?: boolean;
+  testedAt?: string | null;
   oauthFlowAvailable: boolean;
   operations: string[];
   webhooks: boolean;
@@ -61,6 +63,8 @@ export default function IntegrationsPage() {
   const [disconnecting, setDisconnecting] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
   const [savedNote, setSavedNote] = React.useState<string | null>(null);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [testingSaved, setTestingSaved] = React.useState(false);
 
   const loadCatalog = React.useCallback(async () => {
     try {
@@ -68,6 +72,7 @@ export default function IntegrationsPage() {
       if (!res.ok) throw new Error("The app list could not be loaded.");
       const data = await res.json();
       setEntries(Array.isArray(data?.integrations) ? data.integrations : []);
+      setError(null);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "The app list could not be loaded.");
     } finally {
@@ -86,28 +91,32 @@ export default function IntegrationsPage() {
     };
   }, [loadCatalog]);
 
-  const openProvider = async (id: string) => {
+  const openSeqRef = React.useRef(0);
+  const openProvider = async (id: string, keepNote = false, keepTestResult = false) => {
+    const seq = ++openSeqRef.current;
     setSelectedId(id);
     setDetail(null);
     setFieldValues({});
-    setTestResult(null);
+    if (!keepTestResult) setTestResult(null);
     setFormError(null);
-    setSavedNote(null);
+    setDetailError(null);
+    if (!keepNote) setSavedNote(null);
     setDetailLoading(true);
     try {
       const res = await fetch(`/api/integrations/${encodeURIComponent(id)}`, { credentials: "include" });
       const data = await res.json().catch(() => null);
+      if (seq !== openSeqRef.current) return; // a newer pick won
       if (!res.ok) {
-        setFormError(
+        setDetailError(
           typeof data?.error === "string" && data.error ? data.error : "That app could not be opened.",
         );
         return;
       }
       setDetail(data as ProviderDetail);
     } catch {
-      setFormError("That app could not be opened. Please try again.");
+      if (seq === openSeqRef.current) setDetailError("That app could not be opened. Please try again.");
     } finally {
-      setDetailLoading(false);
+      if (seq === openSeqRef.current) setDetailLoading(false);
     }
   };
 
@@ -191,12 +200,14 @@ export default function IntegrationsPage() {
         return;
       }
       setSavedNote(
-        `${detail.displayName} is connected. The key is stored scrambled and will never be shown again.`,
+        typeof data?.note === "string" && data.note
+          ? `${detail.displayName} is connected. ${data.note} Its steps will use this saved connection automatically — no need to pick it on each step.`
+          : `${detail.displayName} is connected. The key is stored scrambled and will never be shown again.`,
       );
       setTestResult(null);
       setFieldValues({});
       await loadCatalog();
-      await openProvider(detail.id);
+      await openProvider(detail.id, true);
     } catch {
       setFormError("The connection could not be saved. Please try again.");
     } finally {
@@ -206,7 +217,11 @@ export default function IntegrationsPage() {
 
   const disconnect = async () => {
     if (!detail) return;
-    if (!window.confirm(`Disconnect ${detail.displayName}? Any agent using it will stop working until you connect it again.`)) {
+    const isGoogle = detail.credentialType === "googleOAuth2";
+    const confirmText = isGoogle
+      ? `Disconnect the shared Google connection? It disconnects every Google app (Gmail, Google Sheets, Google Drive and the other Google apps), and any agent using them will stop working until you connect again. The saved row stays in Credentials.`
+      : `Disconnect ${detail.displayName}? Any agent using it will stop working until you connect it again. The saved row stays in Credentials — disconnecting does not delete it.`;
+    if (!window.confirm(confirmText)) {
       return;
     }
     setFormError(null);
@@ -216,6 +231,8 @@ export default function IntegrationsPage() {
       const res = await fetch(`/api/integrations/${encodeURIComponent(detail.id)}`, {
         method: "DELETE",
         credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(isGoogle ? { confirmShared: true } : {}),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
@@ -226,15 +243,53 @@ export default function IntegrationsPage() {
         );
         return;
       }
-      setSavedNote(`${detail.displayName} is disconnected.`);
+      setSavedNote(
+        typeof data?.note === "string" && data.note
+          ? data.note
+          : `${detail.displayName} is disconnected.`,
+      );
       setFieldValues({});
       setTestResult(null);
       await loadCatalog();
-      await openProvider(detail.id);
+      await openProvider(detail.id, true);
     } catch {
       setFormError("The connection could not be removed. Please try again.");
     } finally {
       setDisconnecting(false);
+    }
+  };
+
+  const testSaved = async () => {
+    if (!detail?.credentialId) return;
+    setFormError(null);
+    setTestingSaved(true);
+    try {
+      const res = await fetch(`/api/integrations/${encodeURIComponent(detail.id)}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "test", credentialId: detail.credentialId }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setFormError(
+          typeof data?.error === "string" && data.error
+            ? data.error
+            : "The test could not be run. Please try again.",
+        );
+        return;
+      }
+      const result = {
+        ok: data?.ok === true,
+        message: typeof data?.message === "string" ? data.message : "The test finished.",
+      };
+      await loadCatalog();
+      await openProvider(detail.id, true, true);
+      setTestResult(result);
+    } catch {
+      setFormError("The test could not be run. Please try again.");
+    } finally {
+      setTestingSaved(false);
     }
   };
 
@@ -247,9 +302,11 @@ export default function IntegrationsPage() {
             Connect an app
           </h2>
           <p className="text-xs text-muted">
-            Pick an app, fill in the key it asks for, test the key with the app itself, then
-            connect. A key the app rejects fails here, in the form — before any agent runs.
-            One saved connection is reused by every agent that needs that app.
+            Pick an app and fill in the key it asks for, then connect. GitHub, Slack, Telegram
+            and Trello keys are tested with the app itself before saving, so a rejected key
+            fails here. Other apps have no automatic test yet — their keys are saved untested
+            and checked when an agent first runs. One saved connection is reused by every
+            agent that needs that app.
           </p>
         </div>
 
@@ -291,7 +348,7 @@ export default function IntegrationsPage() {
               </div>
             ) : visible.length === 0 ? (
               <p className="border-y border-[var(--border)] px-4 py-5 text-center text-xs text-muted">
-                No apps match that search.
+                {error ? "The app list could not be loaded — refresh the page to try again." : "No apps match that search."}
               </p>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -315,7 +372,7 @@ export default function IntegrationsPage() {
                       </span>
                       {entry.connected ? (
                         <span className="shrink-0 rounded-full border border-[var(--border)] px-2 py-0.5 text-[10px] font-semibold text-foreground">
-                          Connected
+                          {entry.tested ? "Connected (tested)" : "Saved — not tested"}
                         </span>
                       ) : (
                         <span className="shrink-0 rounded-full border border-[var(--border)] px-2 py-0.5 text-[10px] text-muted">
@@ -342,8 +399,9 @@ export default function IntegrationsPage() {
                       Its form shows exactly what key it needs.
                     </li>
                     <li>
-                      <span className="font-semibold text-foreground">Test the key.</span>{" "}
-                      The test asks the app itself whether the key works.
+                      <span className="font-semibold text-foreground">Test the key, where offered.</span>{" "}
+                      GitHub, Slack, Telegram and Trello can be tested here; other apps say so
+                      honestly and save the key untested.
                     </li>
                     <li>
                       <span className="font-semibold text-foreground">Connect.</span>{" "}
@@ -351,15 +409,24 @@ export default function IntegrationsPage() {
                     </li>
                     <li>
                       <span className="font-semibold text-foreground">Use it in any agent.</span>{" "}
-                      The app&apos;s steps pick the saved connection by name — the key is never
-                      typed into an agent.
+                      The app&apos;s steps use the saved connection automatically — the key is
+                      never typed into an agent.
                     </li>
                   </ol>
                 </>
-              ) : detailLoading || !detail ? (
+              ) : detailLoading ? (
                 <div className="flex items-center gap-2 px-4 py-3 text-xs text-muted">
                   <Loader2 className="icon-sm animate-spin" />
                   Loading…
+                </div>
+              ) : !detail ? (
+                <div className="space-y-3">
+                  <div className="notice notice-danger" role="alert">
+                    {detailError ?? "That app could not be opened."}
+                  </div>
+                  <Button size="sm" variant="secondary" onClick={() => selectedId && openProvider(selectedId)}>
+                    Try again
+                  </Button>
                 </div>
               ) : (
                 <>
@@ -380,10 +447,17 @@ export default function IntegrationsPage() {
                   {detail.connected ? (
                     <>
                       <p className="mt-4 text-xs leading-relaxed text-muted">
-                        This app is connected. Its steps in any agent will use the saved
-                        connection. The key itself is never shown again.
+                        {detail.tested
+                          ? "This app is connected and its key passed a test with the app. Its steps in any agent use this saved connection automatically. The key itself is never shown again."
+                          : "This key is saved but has not been tested yet, so it is not proven to work. Its steps in any agent will use this saved connection automatically and fail honestly if the app rejects it. The key itself is never shown again."}
                       </p>
-                      <div className="mt-4">
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        {detail.canTest && (
+                          <Button size="sm" variant="secondary" onClick={testSaved} disabled={testingSaved}>
+                            {testingSaved ? <Loader2 className="icon-xs mr-1.5 animate-spin" /> : null}
+                            {testingSaved ? "Testing…" : "Test saved key"}
+                          </Button>
+                        )}
                         <Button
                           variant="danger"
                           size="sm"
@@ -394,6 +468,10 @@ export default function IntegrationsPage() {
                           {disconnecting ? "Disconnecting…" : "Disconnect"}
                         </Button>
                       </div>
+                      <p className="mt-2 text-[11px] text-muted">
+                        Disconnecting detaches the saved row — it stays in Credentials and
+                        stops serving this app until you reconnect.
+                      </p>
                       <p className="mt-4 border-t border-[var(--border)] pt-3 text-[11px] text-muted">
                         To replace the key, fill in the new key below and connect again.
                       </p>
@@ -415,9 +493,10 @@ export default function IntegrationsPage() {
                           type={field.secret ? "password" : "text"}
                           autoComplete="off"
                           value={fieldValues[field.name] ?? ""}
-                          onChange={(event) =>
-                            setFieldValues((prev) => ({ ...prev, [field.name]: event.target.value }))
-                          }
+                          onChange={(event) => {
+                            setFieldValues((prev) => ({ ...prev, [field.name]: event.target.value }));
+                            setTestResult(null);
+                          }}
                           className="mt-2 w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-foreground"
                         />
                       </div>
