@@ -337,6 +337,14 @@ export default function DeploymentCenterPage() {
           {selectedAgent && (
             <p className="mt-2 text-[11px] text-muted">
               Agent ID: <code className="break-all font-mono text-foreground">{selectedAgent._id}</code>
+              <button
+                type="button"
+                onClick={() => copy(selectedAgent._id, "selected_agent_id")}
+                aria-label="Copy selected agent ID"
+                className="btn-copy ml-1"
+              >
+                {copied === "selected_agent_id" ? <Check className="icon-xs" /> : <Copy className="icon-xs" />}
+              </button>
             </p>
           )}
         </Card>
