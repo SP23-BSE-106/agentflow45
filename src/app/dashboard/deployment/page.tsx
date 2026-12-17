@@ -334,6 +334,11 @@ export default function DeploymentCenterPage() {
               ))}
             </select>
           )}
+          {selectedAgent && (
+            <p className="mt-2 text-[11px] text-muted">
+              Agent ID: <code className="break-all font-mono text-foreground">{selectedAgent._id}</code>
+            </p>
+          )}
         </Card>
 
         {/* The one flow, in numbered steps */}
