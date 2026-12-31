@@ -50,8 +50,6 @@ nemotron-*.tar.gz
 # local embedding model weights (downloaded on first use)
 /.hf-cache/
 
-/brag-output
-
 # compiled output of the workflow engine test suite
 /tests/kimi-engine/out/
 
